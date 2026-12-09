@@ -25,7 +25,9 @@ def test_saved_geometry_group(group, count):
         src for p in case["members"] for src in p["original_polygon_ids"]}
     assert all(p["review_status"] == "pending_review" for p in polygons)
     if group in {17, 41, 49, 50}:
-        assert any(d["reason"] == "original_image_boundary" for d in diagnostics)
+            expected = ("near_image_boundary_unverified" if group == 17
+                        else "original_image_boundary_evidence")
+            assert any(d["reason"] == expected for d in diagnostics)
 
 
 def test_only_redundant_vertices_are_normalized():

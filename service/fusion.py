@@ -149,6 +149,15 @@ def _cut_trace(polygon, axis, coordinate, edge):
     return trace if trace.geom_type == 'LineString' and trace.length >= 2 else None
 
 
+def _has_outer_cut(geometry, width, height):
+    return any(_cut_trace(geometry, axis, coordinate, LineString(endpoints)) is not None
+               for axis, coordinate, endpoints in (
+                   (0, 0, [(0, 0), (0, height)]),
+                   (1, 0, [(0, 0), (width, 0)]),
+                   (0, width, [(width, 0), (width, height)]),
+                   (1, height, [(0, height), (width, height)])))
+
+
 def _cut_edge_pair(full, fragment, tiles, width, height, corroborators=()):
     tile = tiles[fragment['tile_ids'][0]]
     left, top = tile.x, tile.y
@@ -287,7 +296,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
     decisions = []
     fallbacks = {}
     review_representatives = {}
-    outer_edge = box(0, 0, width, height).boundary
+    image_boundary = box(0, 0, width, height).boundary
     for group in groups:
         sources = sorted(s for r in group for s in r['sources'])
         tids = sorted({t for r in group for t in r['tile_ids']})
@@ -299,11 +308,11 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
              best['g'].intersection(r['g']).area / best['g'].union(r['g']).area >= .8)
             for r in group)
         method = 'single' if len(group) == 1 else 'quality_selection'
-        outer_sources = sorted(r['sources'][0] for r in group if r['g'].distance(outer_edge) <= .5)
+        outer_sources = sorted(r['sources'][0] for r in group
+                               if _has_outer_cut(r['g'], width, height))
         if outer_sources:
-            diagnostics.append(dict(reason='original_image_boundary', sources=sources,
+            diagnostics.append(dict(reason='original_image_boundary_evidence', sources=sources,
                                     boundary_sources=outer_sources))
-            confirmed = False
         # A cross-tile chain with two separate detections from one tile
         # can bridge adjacent roofs. Do not automatically collapse it.
         repeated_tile = len(tids) != len(group)
@@ -318,6 +327,12 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
         if repeated_tile:
             # Nested same-tile hypotheses are not independent corroboration.
             confirmed = False
+        if confirmed and _has_outer_cut(best['g'], width, height):
+            # Already reconciled within the available image. A crop cannot
+            # recover pixels beyond the image; do not consume the ROI budget.
+            review_representatives[len(decisions)] = (best, 'original_image_boundary')
+            decisions.append((group, best, sources, tids, method, False))
+            continue
         if not confirmed:
             union = unary_union([r['g'] for r in group])
             x0, y0, x1, y1 = union.bounds
@@ -373,7 +388,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                         rejected.append(reason)
                         continue
                     candidates.append(dict(g=g, points=pts, score=p.score, score_cls=p.score_cls))
-                if len(candidates) == 1 and not outer_sources:
+                if len(candidates) == 1:
                     best = candidates[0]
                     confirmed = True
                     method = 'original_roi_reinference'
@@ -381,7 +396,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                 attempts.append({'roi': list(roi), 'reason':
                                  'zero_predictions' if not predictions else
                                  'multiple_valid_candidates' if len(candidates)>1 else
-                                 'original_image_boundary' if candidates else 'validation_rejected',
+                                    'validation_rejected',
                                  'rejected': sorted(set(rejected))})
             if not confirmed:
                 # Fail closed on competing detections or interrupted inference.
@@ -400,6 +415,12 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                         reason='cut_edge_quality_selection', sources=sources,
                         evidence=measurements, attempts=attempts)
                 else:
+                    nearby_sources = sorted(r['sources'][0] for r in group
+                                            if r['g'].distance(image_boundary) <= .5)
+                    if nearby_sources and not outer_sources:
+                        diagnostics.append(dict(reason='near_image_boundary_unverified',
+                                                sources=sources,
+                                                boundary_sources=nearby_sources))
                     diagnostics.append({'reason': 'reinference_failed_or_ambiguous',
                                         'sources': sources, 'roi': list(roi), 'attempts': attempts})
                     if not any(a['reason'] in {'multiple_valid_candidates', 'cancelled', 'timed_out'}
@@ -408,7 +429,8 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                         duplicate = _duplicate_representative(group, records)
                         if duplicate:
                             representative, iou = duplicate
-                            review_representatives[len(decisions)] = representative
+                            review_representatives[len(decisions)] = (
+                                representative, 'duplicate_footprint_pending_review')
                             diagnostics.append(dict(reason='duplicate_footprint_pending_review',
                                                     sources=sources, minimum_pairwise_iou=iou,
                                                     retained_source=representative['sources'][0]))
@@ -444,10 +466,14 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
         if confirmed and i not in conflicting:
             # Groups partition the raw records. Commit one representative
             # with every source; none of its fragments enter the snapshot.
-            output.append(_polygon(session, best, sources, tids, method, True))
+            boundary_cut = _has_outer_cut(best['g'], width, height)
+            if boundary_cut and method == 'original_roi_reinference':
+                diagnostics.append(dict(reason='roi_restored_visible_extent', sources=sources,
+                                        completeness='original_image_boundary'))
+            output.append(_polygon(session, best, sources, tids, method, not boundary_cut))
         elif i in review_representatives:
-            output.append(_polygon(session, review_representatives[i], sources, tids,
-                                   'duplicate_footprint_pending_review', False))
+            representative, review_method = review_representatives[i]
+            output.append(_polygon(session, representative, sources, tids, review_method, False))
         else:
             output.extend(_pending(session, group))
     return sorted(output, key=lambda p: p['id']), diagnostics
