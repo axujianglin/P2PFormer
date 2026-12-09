@@ -132,7 +132,9 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             diagnostics.append({'reason': 'finalization_failed'})
         status = interrupted(s) or status
         s['status'] = status if status != 'succeeded' else (
-            'partial_failed' if s['failures'] or diagnostics else 'succeeded')
+            'partial_failed' if s['failures'] or any(
+                d['reason'] != 'cut_edge_quality_selection' for d in diagnostics
+            ) else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
                              polygons=polygons, diagnostics=diagnostics,
                              protocol_version=settings.protocol_version,

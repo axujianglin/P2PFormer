@@ -2,7 +2,7 @@
 import hashlib
 import json
 import math
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 
@@ -88,6 +88,56 @@ def _linked(a, b, tiles):
         ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
 
 
+def _cut_edge_evidence(group, records, tiles, width, height):
+    """Compare a complete roof with the part visible to the fragment's tile."""
+    if len(group) != 2 or group[0]['tile_ids'] == group[1]['tile_ids']:
+        return None
+    complete = [r for r in group if not r['clipped']]
+    if len(complete) != 1:
+        return None
+    full = complete[0]
+    fragment = next(r for r in group if r is not full)
+    tile = tiles[fragment['tile_ids'][0]]
+    left, top = tile.x, tile.y
+    right, bottom = left + tile.width, top + tile.height
+    roof, partial = full['g'], fragment['g']
+    x0, y0, x1, y1 = roof.bounds
+    edges = [
+        ('left', left > 0, [(left, top), (left, bottom)], left - x0),
+        ('top', top > 0, [(left, top), (right, top)], top - y0),
+        ('right', right < width, [(right, top), (right, bottom)], x1 - right),
+        ('bottom', bottom < height, [(left, bottom), (right, bottom)], y1 - bottom),
+    ]
+    contacts = []
+    for name, internal, endpoints, extension in edges:
+        edge = LineString(endpoints)
+        trace = partial.intersection(edge)
+        if internal and trace.length > 0:
+            contacts.append((name, trace, extension))
+    if len(contacts) != 1:
+        return None
+    name, trace, extension = contacts[0]
+    if extension < 2 or any(extra > 0 for edge, _, _, extra in edges if edge != name):
+        return None
+    visible = roof.intersection(box(left, top, right, bottom))
+    shared = visible.intersection(partial).area
+    coverage = shared / partial.area
+    visible_iou = shared / visible.union(partial).area
+    cut_overlap = roof.intersection(trace).length
+    outside_fraction = 1 - visible.area / roof.area
+    if (coverage < .9 or visible_iou < .85 or cut_overlap < 2
+            or cut_overlap < .9 * trace.length or outside_fraction < .1):
+        return None
+    footprint = roof.union(partial)
+    if any(r['g'].distance(footprint) <= 2 for r in records
+           if all(r is not member for member in group)):
+        return None
+    return full, dict(edge=name, fragment_coverage=coverage, visible_iou=visible_iou,
+                      cut_length=trace.length, cut_overlap=cut_overlap,
+                      roof_fraction_outside_tile=outside_fraction,
+                      retained_source=full['sources'][0])
+
+
 def reconcile(session, width, height, tiles, results, reinfer):
     records, diagnostics = _records(width, height, tiles, results)
     # Polygon overlap and tile provenance; bbox contact alone is never evidence.
@@ -106,6 +156,7 @@ def reconcile(session, width, height, tiles, results, reinfer):
             unseen -= linked
         groups.append([records[i] for i in sorted(group)])
     decisions = []
+    fallbacks = {}
     for group in groups:
         sources = sorted(s for r in group for s in r['sources'])
         tids = sorted({t for r in group for t in r['tile_ids']})
@@ -188,8 +239,23 @@ def reconcile(session, width, height, tiles, results, reinfer):
                                  'multiple_valid_candidates' if len(candidates)>1 else 'validation_rejected',
                                  'rejected': sorted(set(rejected))})
             if not confirmed:
-                diagnostics.append({'reason': 'reinference_failed_or_ambiguous',
-                                    'sources': sources, 'roi': list(roi), 'attempts': attempts})
+                # Fail closed on competing detections or interrupted inference.
+                eligible = all(
+                    a['reason'] in {'zero_predictions', 'validation_rejected'}
+                    and set(a.get('rejected', ())) <= {
+                        'invalid_geometry', 'insufficient_source_coverage'}
+                    for a in attempts)
+                evidence = _cut_edge_evidence(group, records, tiles, width, height) if eligible else None
+                if evidence:
+                    best, measurements = evidence
+                    confirmed = True
+                    method = 'cut_edge_quality_selection'
+                    fallbacks[len(decisions)] = dict(
+                        reason='cut_edge_quality_selection', sources=sources,
+                        evidence=measurements, attempts=attempts)
+                else:
+                    diagnostics.append({'reason': 'reinference_failed_or_ambiguous',
+                                        'sources': sources, 'roi': list(roi), 'attempts': attempts})
         decisions.append((group, best, sources, tids, method, confirmed))
 
     # Independently expanded crops can overlap in empty space between their
@@ -205,6 +271,16 @@ def reconcile(session, width, height, tiles, results, reinfer):
                 conflicting.update((i, j))
                 diagnostics.append({'reason': 'conflicting_reinference',
                                     'sources': sorted(a_sources + b_sources)})
+    for i, diagnostic in fallbacks.items():
+        _, selected, sources, _, _, _ = decisions[i]
+        conflicts = [
+            other_sources for j, (_, other, other_sources, _, _, confirmed) in enumerate(decisions)
+            if i != j and confirmed and selected['g'].intersection(other['g']).area > 0
+        ]
+        if conflicts:
+            conflicting.add(i)
+            diagnostic.update(reason='cut_edge_candidate_conflict', conflicting_sources=conflicts)
+        diagnostics.append(diagnostic)
     output = []
     for i, (group, best, sources, tids, method, confirmed) in enumerate(decisions):
         if confirmed and i not in conflicting:
