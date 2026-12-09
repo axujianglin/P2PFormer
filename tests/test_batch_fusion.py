@@ -120,3 +120,38 @@ def test_failed_retries_include_traceable_reasons():
     assert out[0]['review_status']=='pending_review'
     assert d[0]['attempts']
     assert all(a['reason']=='zero_predictions' for a in d[0]['attempts'])
+
+
+def test_adjacent_tile_fragments_match_along_shared_seam():
+    tiles = {'a': tile(0, 60), 'b': tile(60, 60)}
+
+    def re(roi):
+        return [rect(45-roi[0], 20-roi[1], 75-roi[0], 40-roi[1])]
+
+    output, diagnostics = fuse(
+        {'a': [rect(45, 20, 60, 40)], 'b': [rect(0, 20, 15, 40)]}, tiles, re)
+    assert not diagnostics and len(output) == 1
+    assert output[0]['original_polygon_ids'] == ['a/p', 'b/p']
+    assert output[0]['bbox_xywh'] == [45, 20, 30, 20]
+
+
+def test_cross_tile_bridge_does_not_collapse_two_detections_from_same_tile():
+    results = {'a': [rect(40, 20, 50, 40, 'left'), rect(50, 20, 60, 40, 'right')],
+               'b': [rect(0, 20, 20, 40, 'bridge')]}
+    output, diagnostics = fuse(results)
+    assert len(output) == 3
+    assert all(p['review_status'] == 'pending_review' for p in output)
+    assert diagnostics[0]['reason'] == 'multiple_detections_in_tile'
+
+
+def test_independent_reinferences_cannot_publish_conflicting_replacements():
+    def re(roi):
+        top, bottom = (15, 39) if roi[1] < 10 else (32, 60)
+        return [rect(64-roi[0], top-roi[1], 76-roi[0], bottom-roi[1])]
+
+    tiles = {'a': tile(0, 70), 'b': tile(0, 70)}
+    results = {'a': [rect(65, 20, 70, 30)], 'b': [rect(65, 45, 70, 55)]}
+    output, diagnostics = fuse(results, tiles, re)
+    assert len(output) == 2
+    assert all(p['review_status'] == 'pending_review' for p in output)
+    assert diagnostics == [{'reason': 'conflicting_reinference', 'sources': ['a/p', 'b/p']}]

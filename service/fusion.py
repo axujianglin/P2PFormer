@@ -2,7 +2,7 @@
 import hashlib
 import json
 import math
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 
 
@@ -10,7 +10,11 @@ def stable_id(session, sources):
     return 'building_' + hashlib.sha256(json.dumps([session, sorted(sources)], separators=(',', ':')).encode()).hexdigest()[:24]
 
 
-def reconcile(session, width, height, tiles, results, reinfer):
+class ReinferenceUnavailable(Exception):
+    """A crop could not be evaluated within the batch's execution limits."""
+
+
+def _records(width, height, tiles, results):
     records = []
     diagnostics = []
     for tid in sorted(results):
@@ -30,6 +34,60 @@ def reconcile(session, width, height, tiles, results, reinfer):
                           for x, y in p.points)
             records.append(dict(g=g, points=points, score=p.score, score_cls=p.score_cls,
                                 sources=[source], tile_ids=[tid], clipped=clipped))
+    return records, diagnostics
+
+
+def _polygon(session, record, sources, tile_ids, method, confirmed):
+    x0, y0, x1, y1 = record['g'].bounds
+    return dict(id=stable_id(session, sources), points=record['points'],
+                bbox_xywh=[x0, y0, x1-x0, y1-y0],
+                score=record['score'], score_cls=record['score_cls'],
+                tile_ids=tile_ids, original_polygon_ids=sources,
+                fusion_method=method if confirmed else 'unresolved',
+                review_status='confirmed' if confirmed else 'pending_review')
+
+
+def _pending(session, group):
+    return [_polygon(session, r, r['sources'], r['tile_ids'], 'unresolved', False)
+            for r in group]
+
+
+def pending_snapshot(session, width, height, tiles, results):
+    records, diagnostics = _records(width, height, tiles, results)
+    return sorted(_pending(session, records), key=lambda p: p['id']), diagnostics
+
+
+def _shared_seam(a, b):
+    for left, right in ((a, b), (b, a)):
+        if left.x + left.width == right.x:
+            low, high = max(left.y, right.y), min(left.y + left.height, right.y + right.height)
+            if high > low:
+                return LineString([(right.x, low), (right.x, high)])
+        if left.y + left.height == right.y:
+            low, high = max(left.x, right.x), min(left.x + left.width, right.x + right.width)
+            if high > low:
+                return LineString([(low, right.y), (high, right.y)])
+    return None
+
+
+def _linked(a, b, tiles):
+    ta, tb = a['tile_ids'][0], b['tile_ids'][0]
+    if ta == tb:
+        return False
+    ga, gb = a['g'], b['g']
+    if ga.intersection(gb).area >= .5 * min(ga.area, gb.area):
+        return True
+    if not (a['clipped'] and b['clipped'] and ga.distance(gb) <= 1):
+        return False
+    seam = _shared_seam(tiles[ta], tiles[tb])
+    # Fragments from adjacent tiles must meet along an actual shared edge.
+    # A point contact or a near miss elsewhere is insufficient.
+    return seam is not None and seam.intersection(
+        ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
+
+
+def reconcile(session, width, height, tiles, results, reinfer):
+    records, diagnostics = _records(width, height, tiles, results)
     # Geometry overlap AND distinct tile provenance; bbox contact alone is never evidence.
     groups = []
     unseen = set(range(len(records)))
@@ -38,18 +96,14 @@ def reconcile(session, width, height, tiles, results, reinfer):
         unseen -= group
         while True:
             linked = {j for j in unseen if any(
-                records[i]['tile_ids'] != records[j]['tile_ids'] and
-                (records[i]['g'].intersection(records[j]['g']).area /
-                 min(records[i]['g'].area, records[j]['g'].area) >= .5 or
-                 (records[i]['clipped'] and records[j]['clipped'] and
-                  records[i]['g'].distance(records[j]['g']) <= 1))
+                _linked(records[i], records[j], tiles)
                 for i in group)}
             if not linked:
                 break
             group |= linked
             unseen -= linked
         groups.append([records[i] for i in sorted(group)])
-    output = []
+    decisions = []
     for group in groups:
         sources = sorted(s for r in group for s in r['sources'])
         tids = sorted({t for r in group for t in r['tile_ids']})
@@ -61,6 +115,13 @@ def reconcile(session, width, height, tiles, results, reinfer):
              best['g'].intersection(r['g']).area / best['g'].union(r['g']).area >= .8)
             for r in group)
         method = 'single' if len(group) == 1 else 'quality_selection'
+        # A cross-tile chain with two separate detections from one tile
+        # can bridge adjacent roofs. Do not automatically collapse it.
+        same_tile_ambiguity = len(tids) != len(group)
+        if same_tile_ambiguity:
+            decisions.append((group, best, sources, tids, method, False))
+            diagnostics.append({'reason': 'multiple_detections_in_tile', 'sources': sources})
+            continue
         if not confirmed:
             union = unary_union([r['g'] for r in group])
             x0, y0, x1, y1 = union.bounds
@@ -78,6 +139,9 @@ def reconcile(session, width, height, tiles, results, reinfer):
                 seen_rois.add(roi)
                 try:
                     predictions = list(reinfer(roi))
+                except ReinferenceUnavailable as exc:
+                    attempts.append({'roi': list(roi), 'reason': str(exc)})
+                    break
                 except Exception:
                     attempts.append({'roi': list(roi), 'reason': 'reinference_exception'})
                     continue
@@ -117,12 +181,25 @@ def reconcile(session, width, height, tiles, results, reinfer):
             if not confirmed:
                 diagnostics.append({'reason': 'reinference_failed_or_ambiguous',
                                     'sources': sources, 'roi': list(roi), 'attempts': attempts})
-        selected = [best] if confirmed else group
-        for r in selected:
-            provenance = sources if confirmed else r['sources']
-            output.append(dict(id=stable_id(session, provenance), points=r['points'],
-                               score=r['score'], score_cls=r['score_cls'],
-                               tile_ids=tids if confirmed else r['tile_ids'], original_polygon_ids=provenance,
-                               fusion_method=method if confirmed else 'unresolved',
-                               review_status='confirmed' if confirmed else 'pending_review'))
+        decisions.append((group, best, sources, tids, method, confirmed))
+
+    # Independently expanded crops can overlap in empty space between their
+    # sources. Resolve conflicts against all proposals before publishing any.
+    conflicting = set()
+    recovered = [i for i, (_, _, _, _, method, confirmed) in enumerate(decisions)
+                 if confirmed and method == 'original_roi_reinference']
+    for pos, i in enumerate(recovered):
+        _, a, a_sources, _, _, _ = decisions[i]
+        for j in recovered[pos+1:]:
+            _, b, b_sources, _, _, _ = decisions[j]
+            if a['g'].intersection(b['g']).area > .1 * min(a['g'].area, b['g'].area):
+                conflicting.update((i, j))
+                diagnostics.append({'reason': 'conflicting_reinference',
+                                    'sources': sorted(a_sources + b_sources)})
+    output = []
+    for i, (group, best, sources, tids, method, confirmed) in enumerate(decisions):
+        if confirmed and i not in conflicting:
+            output.append(_polygon(session, best, sources, tids, method, True))
+        else:
+            output.extend(_pending(session, group))
     return sorted(output, key=lambda p: p['id']), diagnostics

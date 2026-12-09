@@ -1,4 +1,5 @@
 import time
+from threading import Event
 from fastapi.testclient import TestClient
 from test_service_api import settings, MockPredictor, image_bytes
 from service.app import create_app
@@ -75,6 +76,29 @@ def test_model_failure_produces_partial_snapshot(settings):
         result=wait_result(c,'s')
         assert result['status']=='partial_failed' and 'a' in result['failures']
 
+
+def test_reversed_tile_delivery_and_reordered_manifest_are_deterministic(settings):
+    from service.predictor import PredictedPolygon
+
+    auth = {'X-API-Key': 'test-secret'}
+    tiles = [dict(tile_id=tid, x=0, y=0, width=32, height=20)
+             for tid in ('a', 'b', 'c')]
+    predictor = MockPredictor([PredictedPolygon([[6, 5], [15, 5], [15, 12]], .9, .9)])
+    snapshots = []
+    for order in ('abc', 'cba'):
+        with TestClient(create_app(settings, predictor)) as c:
+            assert create(c, tiles=tiles).is_success
+            assert create(c, tiles=list(reversed(tiles))).is_success
+            for tid in order + order[-1]:
+                assert c.put('/v1/auto/batches/s/tiles/' + tid, headers=auth,
+                             files={'image': ('tile.png', image_bytes('PNG'))}).is_success
+            snapshots.append(wait_result(c, 's'))
+    assert snapshots[0] == snapshots[1]
+    final = snapshots[0]
+    assert final['image'] == {'width': 32, 'height': 20}
+    assert final['summary']['polygon_count'] == 1
+    assert final['polygons'][0]['tile_ids'] == ['a', 'b', 'c']
+
 def test_batch_roi_replaces_fragment_in_final_response(settings):
     from service.predictor import PredictedPolygon
 
@@ -110,3 +134,39 @@ def test_batch_roi_replaces_fragment_in_final_response(settings):
         assert p['points']==[[45,20],[90,20],[90,50],[45,50]]
         assert p['original_polygon_ids']==['a/building_0001']
         assert predictor.calls==2
+
+
+def test_cancel_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings):
+    from service.predictor import PredictedPolygon
+
+    started, release = Event(), Event()
+
+    class Predictor:
+        def infer(self, pixels, threshold):
+            if pixels.shape[:2] == (100, 80):
+                return [PredictedPolygon([[50, 20], [80, 20], [80, 50], [50, 50]], .9, .9)]
+            started.set()
+            release.wait(3)
+            return []
+
+    auth = {'X-API-Key': 'test-secret'}
+    base = '/v1/auto/batches'
+    app = create_app(settings, Predictor())
+    with TestClient(app) as c:
+        try:
+            manifest = dict(session_id='cancel-roi', width=120, height=100, tile_count=1,
+                            tiles=[dict(tile_id='a', x=0, y=0, width=80, height=100)])
+            assert c.post(base, headers=auth, data={'manifest': json.dumps(manifest)},
+                          files={'original': ('original.png', image_bytes('PNG', (120, 100)))}).is_success
+            assert c.put(base + '/cancel-roi/tiles/a', headers=auth,
+                         files={'image': ('a.png', image_bytes('PNG', (80, 100)))}).is_success
+            assert started.wait(2)
+            assert c.post(base + '/cancel-roi/cancel', headers=auth).is_success
+            result = wait_result(c, 'cancel-roi')
+            assert result['status'] == 'cancelled'
+            assert result['pending_review_count'] == 1
+            assert result['diagnostics'][0]['attempts'][0]['reason'] == 'cancelled'
+            assert app.state.runtime.current_jobs == 1
+        finally:
+            release.set()
+        assert wait_result(c, 'cancel-roi') == result

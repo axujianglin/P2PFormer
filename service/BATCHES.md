@@ -9,6 +9,7 @@
 
 所有接口均使用原有 `X-API-Key`。session_id 是客户端生成的批次唯一标识，
 重用相同 ID 与相同 manifest/原图是幂等的，内容不同返回 409。
+切片清单顺序不影响幂等判断。会话与切片 ID 使用 1–128 个 ASCII 字母、数字、下划线或连字符。
 
 1. `POST /v1/auto/batches` multipart: `manifest` JSON 字符串，`original` 原图文件。
 2. `PUT /v1/auto/batches/{session_id}/tiles/{tile_id}` multipart: `image` 切片。
@@ -21,6 +22,20 @@ manifest 示例：
 {"session_id":"image-001-run-1","width":120,"height":100,"tile_count":2,"score_threshold":0.5,"timeout_seconds":300,"tiles":[{"tile_id":"left","x":0,"y":0,"width":80,"height":100},{"tile_id":"right","x":40,"y":0,"width":80,"height":100}]}
 ```
 
+PowerShell 联调示例。将上面的清单保存为 `manifest.json`，并准备对应尺寸的原图与 PNG 切片：
+
+```powershell
+$batchUrl = 'http://127.0.0.1:8000/v1/auto/batches'
+$sessionUrl = "$batchUrl/image-001-run-1"
+$auth = "X-API-Key: $env:P2PFORMER_API_KEY"
+curl.exe -fsS -H $auth -F 'manifest=<manifest.json' -F 'original=@original.png' $batchUrl
+curl.exe -fsS -H $auth -X PUT -F 'image=@right.png' "$sessionUrl/tiles/right"
+curl.exe -fsS -H $auth -X PUT -F 'image=@left.png' "$sessionUrl/tiles/left"
+curl.exe -fsS -H $auth $sessionUrl
+# 查询返回 final=true 后再获取结果
+curl.exe -fsS -H $auth "$sessionUrl/result"
+```
+
 切片的 width/height 是实际有效图像尺寸，不接收 padding、缩放或旋转。
 服务端必须取得原图；不接受仅切片的拼接推断或任意服务器文件路径。
 所有切片按 BGR 解码后逐像素验证为原图的声明区域；上传无损裁剪 PNG/TIFF。
@@ -31,7 +46,7 @@ manifest 示例：
 
 最终结果形状示例（ID 为示意）：
 ```json
-{"session_id":"image-001-run-1","status":"succeeded","received":2,"completed":2,"tile_count":2,"failures":{},"final":true,"coordinate_space":"original_image_pixel","polygons":[{"id":"building_<sha256-prefix>","points":[[50,20],[70,20],[70,50],[50,50]],"score":0.9,"score_cls":0.9,"tile_ids":["left","right"],"original_polygon_ids":["left/building_0001","right/building_0001"],"fusion_method":"quality_selection","review_status":"confirmed"}],"diagnostics":[]}
+{"session_id":"image-001-run-1","status":"succeeded","received":2,"completed":2,"tile_count":2,"failures":{},"final":true,"protocol_version":"1.0","image":{"width":120,"height":100},"coordinate_space":"original_image_pixel","collection_mode":"replace_auto","fusion_version":"2","pending_review_count":0,"summary":{"polygon_count":1,"score_threshold":0.5},"polygons":[{"id":"building_<sha256-prefix>","points":[[50,20],[70,20],[70,50],[50,50]],"bbox_xywh":[50,20,20,30],"score":0.9,"score_cls":0.9,"tile_ids":["left","right"],"original_polygon_ids":["left/building_0001","right/building_0001"],"fusion_method":"quality_selection","review_status":"confirmed"}],"diagnostics":[]}
 ```
 
 状态：running → finalizing → succeeded / partial_failed / cancelled / timed_out。
@@ -39,13 +54,15 @@ manifest 示例：
 partial_failed 包含推理失败、无效几何或待人工确认候选。
 取消/超时会产生现有结果的冻结快照，并列出缺失/未完成切片；迟到结果不再写入快照。
 原生 GPU 调用无法安全中断，超时后门锁仍保持到实际推理结束。
-finalizing 期间取消不改变已经开始生成的快照。
+finalizing 期间可请求取消。服务停止等待正在进行的重推，也不启动新的重推。
+已验证的结果仍可返回，未解决候选保留待处理标记。轮询到 `final=true` 才能获取快照。
 
 ## 融合与人工处理
 
 按 tile_id 排序映射局部点到原图 x/y，再按跨片真实几何重叠建立连通候选组。
-内部切片边缘风险带内的点视为截断迹象，风险带为短边2%，至少2像素、最多16像素。双截断几何距离 ≤1 像素也可成为候选，
-但不直接合并。仅 bbox 相交从来不足以合并。
+内部切片边缘风险带内的点视为截断迹象，风险带为短边2%，至少2像素、最多16像素。
+相邻切片的双截断轮廓也可成为候选，条件是轮廓间距 ≤1 像素且在真实共边上有至少 2 像素的连续几何支持。
+组内包含同一切片的多个检测时进入人工复核。不同候选组的重推结果明显重叠时，双方也进入复核。
 完整轮廓之间 IoU ≥0.8，或完整轮廓包含截断轮廓面积 ≥95%，且组内每个成员都满足证据时，
 按完整性、置信度、面积、来源字典序确定性选优。
 其他候选组在原图上依次加 50%、100%、200%（至少16像素）上下文重新调用同一模型；通过验证即停止，重复裁区跳过。
@@ -61,6 +78,8 @@ diagnostics 包含原因、来源与 ROI。不要把这些候选显示为已完�
 
 客户端接入：先创建批次，再上传全部切片，轮询进度；final=true 后获取 result，
 原子替换当前 Auto 集合为 polygons，展示 pending_review 和 failures/diagnostics。
+读取批次的 `session_id` 并与当前影像会话核对。批次响应使用独立的结果结构，
+其 `image.width/height` 是整张原图的尺寸，可直接用于整图图层校验。
 不要附加任何原始切片轮廓，也不要再执行跨片融合。用户编辑集合应由客户端另行保存。
 
 ## 配置与 Windows 验证
@@ -69,14 +88,15 @@ diagnostics 包含原因、来源与 ROI。不要把这些候选显示为已完�
 新增请求项 timeout_seconds 默认300，范围1–3600秒。当前固定限制：32个会话（含终态），
 每批最多4096片、原图最多6400万像素，每次ROI重推最多等待60秒，每组最多尝试3个裁区。
 达到会话容量前应导出结果并重启；当前不提供持久化和自动淘汰。内存占用随原图及切片增加。
-批次截止时间覆盖切片收集/初始推理；终态融合另有每次重推60秒上限。
+批次截止时间覆盖切片收集、初始推理及原图裁区重推等待。
+每次重推也有独立的 60 秒等待上限。超时后的快照仍需要少量 CPU 时间整理已取得的结果。
 
 PowerShell（已按仓库 README 准备模型运行环境）：
 ```powershell
 python -m pip install -e .
 python -m pip install -r requirements/service-tests.txt
 python -m compileall -q service
-python -m pytest -q -o addopts='' tests/test_service_api.py tests/test_batch_api.py tests/test_batch_fusion.py
+python -B -m pytest -q -p no:cacheprovider -o addopts='' tests/test_service_api.py tests/test_batch_api.py tests/test_batch_fusion.py tests/test_service_startup.py
 $env:P2PFORMER_API_KEY='replace-me'
 $env:P2PFORMER_CONFIG='D:\models\model.py'
 $env:P2PFORMER_CHECKPOINT='D:\models\weights.pth'

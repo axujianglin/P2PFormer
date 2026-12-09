@@ -11,13 +11,16 @@ from fastapi import Depends, File, Form, UploadFile
 from pydantic import BaseModel, StrictInt, constr
 from starlette.concurrency import run_in_threadpool
 
-from .fusion import reconcile
+from .fusion import ReinferenceUnavailable, pending_snapshot, reconcile
 
 LOGGER = logging.getLogger("p2pformer.service.batches")
+PathId = constr(strict=True, min_length=1, max_length=128,
+                pattern=r"^[A-Za-z0-9_-]+$") if hasattr(BaseModel, "model_validate") else constr(
+                    strict=True, min_length=1, max_length=128, regex=r"^[A-Za-z0-9_-]+$")
 
 
 class Tile(BaseModel):
-    tile_id: constr(min_length=1, max_length=128)
+    tile_id: PathId
     x: StrictInt
     y: StrictInt
     width: StrictInt
@@ -25,7 +28,7 @@ class Tile(BaseModel):
 
 
 class Manifest(BaseModel):
-    session_id: constr(min_length=1, max_length=128)
+    session_id: PathId
     width: StrictInt
     height: StrictInt
     tile_count: StrictInt
@@ -39,6 +42,21 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
     tasks = set()
     app.state.batch_sessions = sessions
 
+    def interrupted(s):
+        return s['stop'] or ('timed_out' if time.monotonic() >= s['deadline'] else None)
+
+    def background(coro):
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+
+        def done(finished):
+            tasks.discard(finished)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(done)
+        return task
+
     def get(sid):
         if sid not in sessions:
             raise Error(404, 'not_found', 'Unknown batch session')
@@ -50,18 +68,33 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                     tile_count=s['m'].tile_count, failures=s['failures'],
                     final=s['snapshot'] is not None)
 
-    async def predict(s, image):
-        while not state.try_start_job():
-            if s['snapshot'] is not None:
-                raise RuntimeError('batch_closed')
+    async def predict(s, image, start_deadline):
+        while (not interrupted(s) and s['snapshot'] is None
+               and time.monotonic() < start_deadline):
+            if state.try_start_job():
+                break
             await asyncio.sleep(.02)
+        else:
+            raise RuntimeError('batch_closed')
         try:
             if not state.model_ready:
                 raise RuntimeError('model_unavailable')
-            raw = await run_in_threadpool(state.predictor.infer, image, s['m'].score_threshold)
+            raw = await run_in_threadpool(
+                state.predictor.infer, np.ascontiguousarray(image), s['m'].score_threshold)
             return build(raw, image.shape[1], image.shape[0], settings.model_name)
         finally:
             state.finish_job()
+
+    async def wait_prediction(s, job, max_seconds):
+        end = time.monotonic() + max_seconds
+        # A native model call owns the gate until it actually returns.
+        while not interrupted(s):
+            if job.done():
+                return job.result()
+            if time.monotonic() >= end:
+                break
+            await asyncio.sleep(.02)
+        raise TimeoutError()
 
     async def finish(s, status):
         if s['snapshot'] is not None or s['finishing']:
@@ -72,23 +105,39 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         # Reconciliation runs in a worker; route all reinference through the same GPU gate.
         loop = asyncio.get_running_loop()
         async def crop(roi):
+            reason = interrupted(s)
+            if reason:
+                return [], reason
             x0,y0,x1,y1 = roi
-            job = asyncio.create_task(predict(s, s['original'][y0:y1, x0:x1].copy()))
-            tasks.add(job)
-            job.add_done_callback(tasks.discard)
-            return await asyncio.wait_for(asyncio.shield(job), 60)
+            job = background(predict(s, s['original'][y0:y1, x0:x1].copy(),
+                                     time.monotonic() + 60))
+            try:
+                return await wait_prediction(s, job, 60), None
+            except TimeoutError:
+                return [], interrupted(s) or 'roi_timeout'
+
         def reinfer(roi):
-            return asyncio.run_coroutine_threadsafe(crop(roi), loop).result()
+            predictions, reason = asyncio.run_coroutine_threadsafe(crop(roi), loop).result()
+            if reason:
+                raise ReinferenceUnavailable(reason)
+            return predictions
         try:
             polygons, diagnostics = await run_in_threadpool(
                 reconcile, m.session_id, m.width, m.height,
                 {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer)
         except Exception:
-            polygons, diagnostics = [], [{'reason':'finalization_failed'}]
+            LOGGER.exception("Batch reconciliation failed for session %r", m.session_id)
+            polygons, diagnostics = pending_snapshot(
+                m.session_id, m.width, m.height, {t.tile_id: t for t in m.tiles}, s['results'])
+            diagnostics.append({'reason': 'finalization_failed'})
+        status = interrupted(s) or status
         s['status'] = status if status != 'succeeded' else (
             'partial_failed' if s['failures'] or diagnostics else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
                              polygons=polygons, diagnostics=diagnostics,
+                             protocol_version=settings.protocol_version,
+                             image=dict(width=m.width, height=m.height),
+                             summary=dict(polygon_count=len(polygons), score_threshold=m.score_threshold),
                              collection_mode='replace_auto', fusion_version='2',
                              pending_review_count=sum(p['review_status'] == 'pending_review' for p in polygons))
         s['snapshot']['final'] = True
@@ -113,17 +162,14 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             if pending:
                 tid = pending[0]
                 try:
-                    # Timeout stops waiting, but the GPU gate stays held until the actual call returns.
-                    job = asyncio.create_task(predict(s, s['images'][tid]))
-                    tasks.add(job)
-                    job.add_done_callback(tasks.discard)
-                    while not job.done() and not s['stop'] and time.monotonic() < s['deadline']:
-                        await asyncio.sleep(.02)
-                    if not job.done():
-                        raise TimeoutError()
-                    s['results'][tid] = job.result()
+                    job = background(predict(s, s['images'].pop(tid), s['deadline']))
+                    s['results'][tid] = await wait_prediction(s, job, s['m'].timeout_seconds)
+                except TimeoutError:
+                    s['failures'][tid] = interrupted(s) or 'inference_timeout'
                 except Exception:
-                    s['failures'][tid] = 'inference_failed_or_timeout'
+                    LOGGER.exception("Batch tile inference failed for session %r tile %r",
+                                     s['m'].session_id, tid)
+                    s['failures'][tid] = 'inference_failed'
             elif len(s['results']) + len(s['failures']) == s['m'].tile_count:
                 await finish(s, 'succeeded')
                 return
@@ -139,7 +185,8 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
     @app.post('/v1/auto/batches', dependencies=[Depends(authorize)])
     async def create(manifest: str = Form(...), original: UploadFile = File(...)):
         try:
-            m = Manifest.parse_raw(manifest)
+            m = (Manifest.model_validate_json(manifest) if hasattr(Manifest, 'model_validate_json')
+                 else Manifest.parse_raw(manifest))
             ids = [t.tile_id for t in m.tiles]
             if not (0 < m.width * m.height <= 64000000 and m.width > 0 and m.height > 0):
                 raise ValueError('dimensions')
@@ -155,7 +202,9 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         data, pixels = await read(original)
         if pixels.shape[:2] != (m.height, m.width):
             raise Error(400, 'dimension_mismatch', 'Original dimensions differ from manifest')
-        fingerprint = hashlib.sha256((json.dumps(json.loads(m.json()), sort_keys=True)).encode() + data).hexdigest()
+        payload = m.model_dump() if hasattr(m, 'model_dump') else m.dict()
+        payload['tiles'].sort(key=lambda tile: tile['tile_id'])
+        fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode() + data).hexdigest()
         if m.session_id in sessions:
             s = get(m.session_id)
             if s['fingerprint'] != fingerprint:
@@ -167,9 +216,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                  status='running', snapshot=None, finishing=False, stop=None,
                  deadline=time.monotonic()+m.timeout_seconds)
         sessions[m.session_id] = s
-        task = asyncio.create_task(worker(s))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        background(worker(s))
         return view(s)
 
     @app.put('/v1/auto/batches/{sid}/tiles/{tid}', dependencies=[Depends(authorize)])
@@ -179,17 +226,19 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         if t is None:
             raise Error(400, 'unknown_tile', 'Tile is not in this batch')
         data, pixels = await read(image)
+        if pixels.shape[:2] != (t.height, t.width):
+            raise Error(400, 'dimension_mismatch', 'Tile dimensions differ from manifest')
         digest = hashlib.sha256(pixels.tobytes()).hexdigest()
         if tid in s['hashes']:
             if s['hashes'][tid] != digest:
                 raise Error(409, 'tile_conflict', 'Duplicate tile has different pixels')
             return view(s)
-        if s['snapshot'] is not None or s['finishing'] or s['stop']:
+        if s['snapshot'] is not None or s['finishing'] or interrupted(s):
             raise Error(409, 'batch_closed', 'Batch no longer accepts tiles')
-        if pixels.shape[:2] != (t.height,t.width) or not np.array_equal(
-                pixels, s['original'][t.y:t.y+t.height,t.x:t.x+t.width]):
+        region = s['original'][t.y:t.y+t.height,t.x:t.x+t.width]
+        if not np.array_equal(pixels, region):
             raise Error(400, 'tile_pixel_mismatch', 'Tile must exactly match the declared original region')
-        s['images'][tid] = pixels
+        s['images'][tid] = region
         s['hashes'][tid] = digest
         return view(s)
 
@@ -207,6 +256,6 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
     @app.post('/v1/auto/batches/{sid}/cancel', dependencies=[Depends(authorize)])
     async def cancel(sid: str):
         s = get(sid)
-        if not s['finishing'] and s['snapshot'] is None:
+        if s['snapshot'] is None and not interrupted(s):
             s['stop'] = 'cancelled'
         return view(s)
