@@ -3,7 +3,7 @@ import hashlib
 import json
 import math
 from shapely.geometry import LineString, Polygon, box
-from shapely.ops import unary_union
+from shapely.ops import linemerge, unary_union
 
 
 def stable_id(session, sources):
@@ -88,37 +88,68 @@ def _linked(a, b, tiles):
         ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
 
 
-def _cut_edge_evidence(group, records, tiles, width, height):
-    """Compare a complete roof with the part visible to the fragment's tile."""
-    if len(group) != 2 or group[0]['tile_ids'] == group[1]['tile_ids']:
+def _tile_edges(tile, width, height):
+    left, top = tile.x, tile.y
+    right, bottom = left + tile.width, top + tile.height
+    return [
+        ('left', left > 0, [(left, top), (left, bottom)], 0, left, -1),
+        ('top', top > 0, [(left, top), (right, top)], 1, top, -1),
+        ('right', right < width, [(right, top), (right, bottom)], 0, right, 1),
+        ('bottom', bottom < height, [(left, bottom), (right, bottom)], 1, bottom, 1),
+    ]
+
+
+def _cut_trace(polygon, axis, coordinate, edge):
+    """Project one continuous boundary run from the subpixel band onto its edge."""
+    points = list(polygon.exterior.coords)
+    segments = []
+    for a, b in zip(points, points[1:]):
+        offsets = abs(a[axis] - coordinate), abs(b[axis] - coordinate)
+        along = 1 - axis
+        length = abs(a[along] - b[along])
+        if max(offsets) <= .5 and length > 0 and abs(a[axis] - b[axis]) <= .1 * length:
+            projected = [list(a), list(b)]
+            projected[0][axis] = projected[1][axis] = coordinate
+            segments.append(LineString(projected))
+    if not segments:
         return None
-    complete = [r for r in group if not r['clipped']]
-    if len(complete) != 1:
-        return None
-    full = complete[0]
-    fragment = next(r for r in group if r is not full)
+    trace = unary_union(segments).intersection(edge)
+    if trace.geom_type == 'MultiLineString':
+        trace = linemerge(trace)
+    return trace if trace.geom_type == 'LineString' and trace.length >= 2 else None
+
+
+def _cut_edge_pair(full, fragment, tiles, width, height):
     tile = tiles[fragment['tile_ids'][0]]
     left, top = tile.x, tile.y
     right, bottom = left + tile.width, top + tile.height
     roof, partial = full['g'], fragment['g']
-    x0, y0, x1, y1 = roof.bounds
-    edges = [
-        ('left', left > 0, [(left, top), (left, bottom)], left - x0),
-        ('top', top > 0, [(left, top), (right, top)], top - y0),
-        ('right', right < width, [(right, top), (right, bottom)], x1 - right),
-        ('bottom', bottom < height, [(left, bottom), (right, bottom)], y1 - bottom),
-    ]
+    edges = _tile_edges(tile, width, height)
     contacts = []
-    for name, internal, endpoints, extension in edges:
-        edge = LineString(endpoints)
-        trace = partial.intersection(edge)
-        if internal and trace.length > 0:
-            contacts.append((name, trace, extension))
+    for name, internal, endpoints, axis, coordinate, _ in edges:
+        if not internal:
+            continue
+        trace = _cut_trace(partial, axis, coordinate, LineString(endpoints))
+        if trace is not None:
+            contacts.append((name, trace, axis, LineString(endpoints)))
     if len(contacts) != 1:
         return None
-    name, trace, extension = contacts[0]
-    if extension < 2 or any(extra > 0 for edge, _, _, extra in edges if edge != name):
+    name, trace, cut_axis, cut_edge = contacts[0]
+    # The selected roof must cross only the evidenced edge of the fragment tile.
+    extensions = {side: direction * (roof.bounds[axis + (2 if direction > 0 else 0)]
+                                    - coordinate)
+                  for side, _, _, axis, coordinate, direction in edges}
+    if extensions[name] < 2 or any(extra > 0 for side, extra in extensions.items() if side != name):
         return None
+    full_tile = tiles[full['tile_ids'][0]]
+    margin = max(2, min(16, min(full_tile.width, full_tile.height) * .02))
+    for _, internal, endpoints, axis, _, _ in _tile_edges(full_tile, width, height):
+        if internal:
+            clearance = roof.distance(LineString(endpoints))
+            # An orthogonal edge inside the risk band is allowed only with
+            # clear separation. The roof must clear both edges on the cut axis.
+            if clearance <= (margin if axis == cut_axis else 2):
+                return None
     visible = roof.intersection(box(left, top, right, bottom))
     shared = visible.intersection(partial).area
     coverage = shared / partial.area
@@ -128,14 +159,29 @@ def _cut_edge_evidence(group, records, tiles, width, height):
     if (coverage < .9 or visible_iou < .85 or cut_overlap < 2
             or cut_overlap < .9 * trace.length or outside_fraction < .1):
         return None
-    footprint = roof.union(partial)
+    return dict(edge=name, fragment_coverage=coverage, visible_iou=visible_iou,
+                      cut_length=trace.length, cut_overlap=cut_overlap,
+                      cut_edge_gap=partial.distance(cut_edge),
+                      cut_trace_tolerance=.5,
+                      roof_fraction_outside_tile=outside_fraction,
+                      retained_source=full['sources'][0])
+
+
+def _cut_edge_evidence(group, records, tiles, width, height):
+    if len(group) != 2 or group[0]['tile_ids'] == group[1]['tile_ids']:
+        return None
+    matches = []
+    for full, fragment in (group, group[::-1]):
+        evidence = _cut_edge_pair(full, fragment, tiles, width, height)
+        if evidence is not None:
+            matches.append((full, evidence))
+    if len(matches) != 1:
+        return None
+    footprint = group[0]['g'].union(group[1]['g'])
     if any(r['g'].distance(footprint) <= 2 for r in records
            if all(r is not member for member in group)):
         return None
-    return full, dict(edge=name, fragment_coverage=coverage, visible_iou=visible_iou,
-                      cut_length=trace.length, cut_overlap=cut_overlap,
-                      roof_fraction_outside_tile=outside_fraction,
-                      retained_source=full['sources'][0])
+    return matches[0]
 
 
 def reconcile(session, width, height, tiles, results, reinfer):
