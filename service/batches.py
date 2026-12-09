@@ -156,8 +156,9 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         status = interrupted(s) or status
         s['status'] = status if status != 'succeeded' else (
             'partial_failed' if s['failures'] or any(
-                d['reason'] != 'cut_edge_quality_selection' for d in diagnostics
-            ) else 'succeeded')
+                d['reason'] not in {'cut_edge_quality_selection', 'polygon_union',
+                                    'polygon_union_rejected'} for d in diagnostics
+            ) or any(p['review_status'] == 'pending_review' for p in polygons) else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
                              polygons=polygons, diagnostics=diagnostics,
                              protocol_version=settings.protocol_version,

@@ -2,7 +2,9 @@
 import hashlib
 import json
 import math
+from itertools import combinations
 from shapely.geometry import LineString, Polygon, box
+from shapely.geometry.polygon import orient
 from shapely.ops import linemerge, unary_union
 from shapely.validation import explain_validity
 
@@ -42,15 +44,24 @@ def _records(width, height, tiles, results, audit=None):
     diagnostics = []
     for tid in sorted(results):
         t = tiles[tid]
-        for p in sorted(results[tid], key=lambda p: p.id):
+        seen = {}
+        for p in sorted(results[tid], key=lambda p: (p.id, p.points, p.score, p.score_cls)):
+            signature = (p.points, p.score, p.score_cls)
+            if p.id in seen:
+                if seen[p.id] != signature:
+                    diagnostics.append(dict(reason='conflicting_source_result',
+                                            sources=[tid + '/' + p.id]))
+                continue
+            seen[p.id] = signature
             points = [[x + t.x, y + t.y] for x, y in p.points]
             source = tid + '/' + p.id
             original_points = points
             points, g, normalization = _validated_geometry(points)
-            if audit and (normalization or not g.is_valid or g.area <= 0):
+            if audit:
                 audit("tile_geometry", source=source, points=original_points,
                       score=p.score, score_cls=p.score_cls,
                       coordinate_space="original_image_pixel",
+                      tile_extent=[t.x, t.y, t.x+t.width, t.y+t.height],
                       reason="redundant_vertices" if normalization else explain_validity(g),
                       normalization=normalization)
             if not g.is_valid or g.area <= 0:
@@ -63,6 +74,7 @@ def _records(width, height, tiles, results, audit=None):
                           (t.y + t.height < height and y >= t.height - margin)
                           for x, y in p.points)
             records.append(dict(g=g, points=points, score=p.score, score_cls=p.score_cls,
+                                tile_box=box(t.x, t.y, t.x+t.width, t.y+t.height),
                                 sources=[source], tile_ids=[tid], clipped=clipped))
     return records, diagnostics
 
@@ -100,22 +112,31 @@ def _shared_seam(a, b):
     return None
 
 
-def _linked(a, b, tiles):
+def _linked(a, b, tiles, width, height):
     ta, tb = a['tile_ids'][0], b['tile_ids'][0]
     ga, gb = a['g'], b['g']
     if ta == tb:
         # The model can produce a roof and a nested fragment in one tile.
         # Containment is candidate evidence only; require crop verification.
         return ga.intersection(gb).area >= .98 * min(ga.area, gb.area)
-    if ga.intersection(gb).area >= .5 * min(ga.area, gb.area):
+    if not a['tile_box'].intersects(b['tile_box']):
+        return False
+    shared = ga.intersection(gb).area
+    if shared >= .5 * min(ga.area, gb.area):
         return True
-    if not (a['clipped'] and b['clipped'] and ga.distance(gb) <= 1):
+    if not (a['clipped'] and b['clipped']):
+        return False
+    if ga.distance(gb) > 1:
         return False
     seam = _shared_seam(tiles[ta], tiles[tb])
     # Fragments from adjacent tiles must meet along an actual shared edge.
     # A point contact or a near miss elsewhere is insufficient.
-    return seam is not None and seam.intersection(
-        ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
+    if seam is not None and ga.distance(gb) <= 1:
+        return seam.intersection(ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
+    if shared:
+        return bool(_stitch_pair(a, b, _internal_cuts(a, tiles[ta], width, height),
+                                 _internal_cuts(b, tiles[tb], width, height)))
+    return False
 
 
 def _tile_edges(tile, width, height):
@@ -156,6 +177,140 @@ def _has_outer_cut(geometry, width, height):
                    (1, 0, [(0, 0), (width, 0)]),
                    (0, width, [(width, 0), (width, height)]),
                    (1, height, [(0, height), (width, height)])))
+
+
+def _internal_cuts(record, tile, width, height):
+    cuts = {}
+    for name, internal, endpoints, axis, coordinate, direction in _tile_edges(tile, width, height):
+        if internal:
+            trace = _cut_trace(record['g'], axis, coordinate, LineString(endpoints))
+            if trace is not None:
+                cuts[name] = trace, axis, coordinate, direction
+    return cuts
+
+
+def _seam_profile_agrees(a, b, trace, axis, coordinate, direction):
+    """Compare section endpoints one pixel into each fragment."""
+    along = 1 - axis
+    lo, hi = trace.bounds[along], trace.bounds[along+2]
+    sections = []
+    for g, offset in ((a, -direction), (b, direction)):
+        ends = [[0, 0], [0, 0]]
+        for pt, position in zip(ends, (lo-3, hi+3)):
+            pt[axis], pt[along] = coordinate+offset, position
+        section = g.intersection(LineString(ends))
+        if section.geom_type != 'LineString' or section.length < .8 * trace.length:
+            return False
+        sections.append((section.bounds[along], section.bounds[along+2]))
+    # The mean of opposite samples estimates the continuation at the seam.
+    return all(abs((x+y)/2 - end) <= 1 for x, y, end in zip(*sections, (lo, hi)))
+
+
+def _stitch_pair(a, b, cuts_a, cuts_b):
+    ga, gb = a['g'], b['g']
+    common = a['tile_box'].intersection(b['tile_box'])
+    if common.area > 0:
+        va, vb = ga.intersection(common), gb.intersection(common)
+        shared = va.intersection(vb).area
+        visible_area = va.union(vb).area
+        iou = shared / visible_area if visible_area else 0
+        matches = []
+        if iou >= .9:
+            for first, partner in ((cuts_a, gb), (cuts_b, ga)):
+                if any(partner.intersection(trace).length >= .98 * trace.length
+                       and partner.bounds[axis] < value < partner.bounds[axis+2]
+                       and trace.difference(partner.boundary).length >= .9 * trace.length
+                       for trace, axis, value, _ in first.values()):
+                    matches.append(True)
+        if len(matches) == 2:
+            return dict(kind='overlap_continuation', common_iou=iou, shared_area=shared)
+        # Comparable observations which do not agree must not be linked
+        # indirectly through a third tile.
+        return False if visible_area and iou < .9 else None
+    if common.geom_type == 'LineString' and common.length >= 2:
+        for ta, axis, value, direction in cuts_a.values():
+            for tb, bx, bv, bd in cuts_b.values():
+                if (axis, value, direction) != (bx, bv, -bd):
+                    continue
+                match = ta.intersection(tb).intersection(common)
+                if (match.geom_type == 'LineString' and match.length >= 2
+                        and match.length >= .95 * max(ta.length, tb.length)
+                        and _seam_profile_agrees(ga, gb, match, axis, value, direction)):
+                    return dict(kind='shared_seam', trace=list(match.coords),
+                                shared_length=match.length)
+    return None
+
+
+def _canonical_ring(polygon):
+    points = [list(p) for p in list(orient(polygon, sign=1).exterior.coords)[:-1]]
+    first = min(range(len(points)), key=points.__getitem__)
+    return points[first:] + points[:first]
+
+
+def _stitch(group, records, tiles, width, height):
+    """Return one lossless exterior or a reason to use the existing fallback."""
+    if len(group) < 2 or len({r['tile_ids'][0] for r in group}) != len(group):
+        return None, None
+    cuts = [_internal_cuts(r, tiles[r['tile_ids'][0]], width, height) for r in group]
+    if not all(cuts):
+        return None, None
+    connected = {i: set() for i in range(len(group))}
+    evidence = []
+    inconsistent = False
+    for i, j in combinations(range(len(group)), 2):
+        match = _stitch_pair(group[i], group[j], cuts[i], cuts[j])
+        if match is False:
+            inconsistent = True
+            continue
+        if match:
+            evidence.append(dict(match, sources=sorted(group[i]['sources']+group[j]['sources'])))
+            connected[i].add(j)
+            connected[j].add(i)
+    if inconsistent:
+        return None, dict(reason='inconsistent_overlap', matches=evidence)
+    component, todo = {0}, [0]
+    while todo:
+        for neighbor in connected[todo.pop()] - component:
+            component.add(neighbor)
+            todo.append(neighbor)
+    if len(component) != len(group):
+        return None, dict(reason='unverified_seam_links', matches=evidence)
+    # Partners which cannot corroborate each other may use different
+    # edges of the same fragment, but may not compete for the same edge.
+    for i, neighbors in connected.items():
+        for j, k in combinations(sorted(neighbors), 2):
+            if k in connected[j]:
+                continue
+            if any(trace.intersection(group[j]['g']).length > 0
+                   and trace.intersection(group[k]['g']).length > 0
+                   for trace, _, _, _ in cuts[i].values()):
+                return None, dict(reason='competing_seam_matches', matches=evidence)
+    merged = unary_union([r['g'] for r in group])
+    for condition, reason in (
+        (merged.geom_type != 'Polygon', 'union_has_multiple_components'),
+        (not merged.is_valid or merged.area <= 0, 'invalid_union_geometry'),
+        (not box(0, 0, width, height).covers(merged), 'union_outside_image'),
+        (any(r['g'].difference(merged).area > 1e-8 for r in group), 'union_lost_source_area'),
+    ):
+        if condition:
+            return None, dict(reason=reason, matches=evidence)
+    if merged.interiors:
+        return None, dict(reason='union_has_unrepresentable_holes', matches=evidence)
+    # Evaluate the original boundary near the trace, including subpixel
+    # evidence projections. Tolerance is used for measurement only.
+    if any(trace.intersection(merged.boundary.buffer(.5)).length >= max(2, .1 * trace.length)
+           for cut in cuts for trace, _, _, _ in cut.values()):
+        return None, dict(reason='union_has_unresolved_cut', matches=evidence)
+    if any(r['g'].intersection(merged).area > 0 for r in records
+           if all(r is not member for member in group)):
+        return None, dict(reason='union_has_external_competitor', matches=evidence)
+    representative = min(group, key=lambda r: (-r['score'], r['sources']))
+    return dict(g=merged, points=_canonical_ring(merged), score=representative['score'],
+                score_cls=representative['score_cls']), dict(
+        reason='polygon_union', matches=evidence,
+        score_source=representative['sources'][0],
+        source_scores=[dict(source=r['sources'][0], score=r['score'], score_cls=r['score_cls'])
+                       for r in group])
 
 
 def _cut_edge_pair(full, fragment, tiles, width, height, corroborators=()):
@@ -278,6 +433,8 @@ def _duplicate_representative(group, records):
 
 def reconcile(session, width, height, tiles, results, reinfer, audit=None):
     records, diagnostics = _records(width, height, tiles, results, audit)
+    conflicted_sources = {src for d in diagnostics if d['reason'] == 'conflicting_source_result'
+                          for src in d['sources']}
     # Polygon overlap and tile provenance; bbox contact alone is never evidence.
     groups = []
     unseen = set(range(len(records)))
@@ -286,7 +443,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
         unseen -= group
         while True:
             linked = {j for j in unseen if any(
-                _linked(records[i], records[j], tiles)
+                _linked(records[i], records[j], tiles, width, height)
                 for i in group)}
             if not linked:
                 break
@@ -307,7 +464,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             (best['g'].intersection(r['g']).area / r['g'].area >= .95 if r['clipped'] else
              best['g'].intersection(r['g']).area / best['g'].union(r['g']).area >= .8)
             for r in group)
-        method = 'single' if len(group) == 1 else 'quality_selection'
+        method = 'single' if len(group) == 1 else 'duplicate_selection'
         outer_sources = sorted(r['sources'][0] for r in group
                                if _has_outer_cut(r['g'], width, height))
         if outer_sources:
@@ -324,6 +481,9 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             decisions.append((group, best, sources, tids, method, False))
             diagnostics.append({'reason': 'multiple_detections_in_tile', 'sources': sources})
             continue
+        if conflicted_sources.intersection(sources):
+            decisions.append((group, best, sources, tids, method, False))
+            continue
         if repeated_tile:
             # Nested same-tile hypotheses are not independent corroboration.
             confirmed = False
@@ -333,6 +493,24 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             review_representatives[len(decisions)] = (best, 'original_image_boundary')
             decisions.append((group, best, sources, tids, method, False))
             continue
+        if not confirmed:
+            stitched, evidence = _stitch(group, records, tiles, width, height)
+            if evidence:
+                if audit:
+                    audit("seam_match", sources=sources, evidence=evidence)
+                if stitched:
+                    if audit:
+                        audit("stitched_geometry", sources=sources, points=stitched['points'],
+                              coordinate_space="original_image_pixel", evidence=evidence)
+                    diagnostics.append(dict(reason='polygon_union', sources=sources, evidence=evidence))
+                    decisions.append((group, stitched, sources, tids, 'polygon_union', True))
+                    continue
+                diagnostics.append(dict(reason='polygon_union_rejected', sources=sources, evidence=evidence))
+                if (evidence['reason'] in {'competing_seam_matches', 'union_has_external_competitor',
+                                           'union_has_unrepresentable_holes'}
+                        or (evidence['reason'] == 'inconsistent_overlap' and evidence['matches'])):
+                    decisions.append((group, best, sources, tids, method, False))
+                    continue
         if not confirmed:
             union = unary_union([r['g'] for r in group])
             x0, y0, x1, y1 = union.bounds
@@ -442,12 +620,14 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
     # sources. Resolve conflicts against all proposals before publishing any.
     conflicting = set()
     recovered = [i for i, (_, _, _, _, method, confirmed) in enumerate(decisions)
-                 if confirmed and method == 'original_roi_reinference']
+        if confirmed and method in {'original_roi_reinference', 'polygon_union'}]
     for pos, i in enumerate(recovered):
         _, a, a_sources, _, _, _ = decisions[i]
         for j in recovered[pos+1:]:
             _, b, b_sources, _, _, _ = decisions[j]
-            if a['g'].intersection(b['g']).area > .1 * min(a['g'].area, b['g'].area):
+            if (a['g'].intersection(b['g']).area > .1 * min(a['g'].area, b['g'].area)
+                    and (decisions[i][4] == 'original_roi_reinference'
+                         or decisions[j][4] == 'original_roi_reinference')):
                 conflicting.update((i, j))
                 diagnostics.append({'reason': 'conflicting_reinference',
                                     'sources': sorted(a_sources + b_sources)})
@@ -467,6 +647,11 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             # Groups partition the raw records. Commit one representative
             # with every source; none of its fragments enter the snapshot.
             boundary_cut = _has_outer_cut(best['g'], width, height)
+            if boundary_cut and method == 'polygon_union':
+                diagnostics.append(dict(reason='original_image_boundary_evidence', sources=sources,
+                                        boundary_sources=[
+                                            r['sources'][0] for r in group
+                                            if _has_outer_cut(r['g'], width, height)]))
             if boundary_cut and method == 'original_roi_reinference':
                 diagnostics.append(dict(reason='roi_restored_visible_extent', sources=sources,
                                         completeness='original_image_boundary'))

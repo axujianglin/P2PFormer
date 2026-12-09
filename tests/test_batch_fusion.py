@@ -28,16 +28,16 @@ def test_complete_duplicate_quality_order_and_stable_ids():
 def test_complete_replaces_truncated():
     out,d=fuse({'a':[rect(50,20,80,50)],'b':[rect(10,20,50,50)]})
     assert len(out)==1 and not d
-    assert out[0]['fusion_method']=='quality_selection'
+    assert out[0]['fusion_method']=='duplicate_selection'
 
 
-def test_both_truncated_reinfer_replaces_all():
+def test_overlap_continuation_replaces_all_without_reinference():
     tiles={'a':tile(0,70),'b':tile(50,70)}
     def re(roi):
-        return [rect(40-roi[0],20-roi[1],90-roi[0],50-roi[1])]
+        pytest.fail('Verified overlap should use geometric stitching')
     out,d=fuse({'a':[rect(40,20,70,50)],'b':[rect(0,20,40,50)]},tiles,re)
-    assert len(out)==1 and not d
-    assert out[0]['fusion_method']=='original_roi_reinference'
+    assert len(out)==1 and d[0]['reason']=='polygon_union'
+    assert out[0]['fusion_method']=='polygon_union'
     assert out[0]['original_polygon_ids']==['a/p','b/p']
 
 
@@ -130,7 +130,8 @@ def test_adjacent_tile_fragments_match_along_shared_seam():
 
     output, diagnostics = fuse(
         {'a': [rect(45, 20, 60, 40)], 'b': [rect(0, 20, 15, 40)]}, tiles, re)
-    assert not diagnostics and len(output) == 1
+    assert diagnostics[0]['evidence']['matches'][0]['kind'] == 'shared_seam'
+    assert len(output) == 1
     assert output[0]['original_polygon_ids'] == ['a/p', 'b/p']
     assert output[0]['bbox_xywh'] == [45, 20, 30, 20]
 
