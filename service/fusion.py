@@ -4,6 +4,7 @@ import json
 import math
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import linemerge, unary_union
+from shapely.validation import explain_validity
 
 
 def stable_id(session, sources):
@@ -14,15 +15,44 @@ class ReinferenceUnavailable(Exception):
     """A crop could not be evaluated within the batch's execution limits."""
 
 
-def _records(width, height, tiles, results):
+def _validated_geometry(points):
+    """Remove only redundant consecutive and closing vertices."""
+    original = Polygon(points)
+    normalized = []
+    for point in points:
+        if not normalized or point != normalized[-1]:
+            normalized.append(point)
+    if len(normalized) > 1 and normalized[0] == normalized[-1]:
+        normalized.pop()
+    if len(normalized) < 3:
+        return points, original, None
+    candidate = Polygon(normalized)
+    if (normalized != points and candidate.is_valid and candidate.area > 0
+            and original.area == candidate.area
+            and original.boundary.equals(candidate.boundary)
+            and original.geom_type == candidate.geom_type
+            and len(original.interiors) == len(candidate.interiors)):
+        return normalized, candidate, dict(removed_vertices=len(points)-len(normalized),
+                                           area_delta=0, boundary_delta=0, components=1)
+    return points, original, None
+
+
+def _records(width, height, tiles, results, audit=None):
     records = []
     diagnostics = []
     for tid in sorted(results):
         t = tiles[tid]
-        for p in results[tid]:
+        for p in sorted(results[tid], key=lambda p: p.id):
             points = [[x + t.x, y + t.y] for x, y in p.points]
-            g = Polygon(points)
             source = tid + '/' + p.id
+            original_points = points
+            points, g, normalization = _validated_geometry(points)
+            if audit and (normalization or not g.is_valid or g.area <= 0):
+                audit("tile_geometry", source=source, points=original_points,
+                      score=p.score, score_cls=p.score_cls,
+                      coordinate_space="original_image_pixel",
+                      reason="redundant_vertices" if normalization else explain_validity(g),
+                      normalization=normalization)
             if not g.is_valid or g.area <= 0:
                 diagnostics.append({'reason': 'invalid_geometry', 'sources': [source]})
                 continue
@@ -43,7 +73,7 @@ def _polygon(session, record, sources, tile_ids, method, confirmed):
                 bbox_xywh=[x0, y0, x1-x0, y1-y0],
                 score=record['score'], score_cls=record['score_cls'],
                 tile_ids=tile_ids, original_polygon_ids=sources,
-                fusion_method=method if confirmed else 'unresolved',
+                fusion_method=method,
                 review_status='confirmed' if confirmed else 'pending_review')
 
 
@@ -52,8 +82,8 @@ def _pending(session, group):
             for r in group]
 
 
-def pending_snapshot(session, width, height, tiles, results):
-    records, diagnostics = _records(width, height, tiles, results)
+def pending_snapshot(session, width, height, tiles, results, audit=None):
+    records, diagnostics = _records(width, height, tiles, results, audit)
     return sorted(_pending(session, records), key=lambda p: p['id']), diagnostics
 
 
@@ -214,8 +244,31 @@ def _cut_edge_evidence(group, records, tiles, width, height):
     return matches[0]
 
 
-def reconcile(session, width, height, tiles, results, reinfer):
-    records, diagnostics = _records(width, height, tiles, results)
+def _duplicate_representative(group, records):
+    """Prove agreement directly between every pair, without transitive links."""
+    if len(group) < 2 or len({r['tile_ids'][0] for r in group}) != len(group):
+        return None
+    pairs = [(a, b, a['g'].intersection(b['g']).area / a['g'].union(b['g']).area)
+             for i, a in enumerate(group) for b in group[i+1:]]
+    minimum_iou = min(iou for _, _, iou in pairs)
+    if minimum_iou < .90:
+        return None
+    # Use actual intersection to detect external competitors. A close,
+    # disjoint neighbor (as at G33) remains independently visible.
+    if any(r['g'].intersection(g['g']).area >= .05 * min(r['g'].area, g['g'].area)
+           for r in records if all(r is not member for member in group) for g in group):
+        return None
+    supports = {r['sources'][0]: [] for r in group}
+    for a, b, iou in pairs:
+        supports[a['sources'][0]].append(iou)
+        supports[b['sources'][0]].append(iou)
+    best = min(group, key=lambda r: (
+        r['clipped'], -min(supports[r['sources'][0]]), -r['score'], r['sources']))
+    return best, minimum_iou
+
+
+def reconcile(session, width, height, tiles, results, reinfer, audit=None):
+    records, diagnostics = _records(width, height, tiles, results, audit)
     # Polygon overlap and tile provenance; bbox contact alone is never evidence.
     groups = []
     unseen = set(range(len(records)))
@@ -233,6 +286,8 @@ def reconcile(session, width, height, tiles, results, reinfer):
         groups.append([records[i] for i in sorted(group)])
     decisions = []
     fallbacks = {}
+    review_representatives = {}
+    outer_edge = box(0, 0, width, height).boundary
     for group in groups:
         sources = sorted(s for r in group for s in r['sources'])
         tids = sorted({t for r in group for t in r['tile_ids']})
@@ -244,6 +299,11 @@ def reconcile(session, width, height, tiles, results, reinfer):
              best['g'].intersection(r['g']).area / best['g'].union(r['g']).area >= .8)
             for r in group)
         method = 'single' if len(group) == 1 else 'quality_selection'
+        outer_sources = sorted(r['sources'][0] for r in group if r['g'].distance(outer_edge) <= .5)
+        if outer_sources:
+            diagnostics.append(dict(reason='original_image_boundary', sources=sources,
+                                    boundary_sources=outer_sources))
+            confirmed = False
         # A cross-tile chain with two separate detections from one tile
         # can bridge adjacent roofs. Do not automatically collapse it.
         repeated_tile = len(tids) != len(group)
@@ -274,7 +334,7 @@ def reconcile(session, width, height, tiles, results, reinfer):
                     continue
                 seen_rois.add(roi)
                 try:
-                    predictions = list(reinfer(roi))
+                    predictions = list(reinfer(roi, sources) if audit else reinfer(roi))
                 except ReinferenceUnavailable as exc:
                     attempts.append({'roi': list(roi), 'reason': str(exc)})
                     break
@@ -285,43 +345,53 @@ def reconcile(session, width, height, tiles, results, reinfer):
                 rejected = []
                 for p in predictions:
                     pts = [[x+roi[0], y+roi[1]] for x,y in p.points]
-                    g = Polygon(pts)
+                    raw_points = pts
+                    pts, g, normalization = _validated_geometry(pts)
                     reason = None
                     if not g.is_valid or g.area <= 0:
                         reason = 'invalid_geometry'
                     elif g.intersection(union).area / union.area < .95:
                         reason = 'insufficient_source_coverage'
+                    elif any(g.intersection(r['g']).area < .95 * r['g'].area for r in group):
+                        reason = 'insufficient_member_coverage'
                     elif any((roi[0]>0 and x<=roi[0]+2) or (roi[1]>0 and y<=roi[1]+2) or
                              (roi[2]<width and x>=roi[2]-2) or (roi[3]<height and y>=roi[3]-2) for x,y in pts):
                         reason = 'roi_boundary_truncation'
                     elif any(g.intersection(r['g']).area / r['g'].area > .1
-                             for r in records if r not in group):
+                             for r in records if all(r is not member for member in group)):
                         reason = 'overlaps_external_detection'
                     # Large recovery is allowed for edge fragments, but still
                     # requires source coverage and no neighboring detection.
                     elif g.area > union.area * (8 if any(r['clipped'] for r in group) else 2):
                         reason = 'unsupported_area_growth'
+                    if audit:
+                        audit("roi_prediction", sources=sources, roi=list(roi), polygon_id=getattr(p, 'id', None),
+                              points=raw_points, coordinate_space="original_image_pixel",
+                              score=p.score, score_cls=p.score_cls, reason=reason,
+                              geometry_validity=explain_validity(g), normalization=normalization)
                     if reason:
                         rejected.append(reason)
                         continue
                     candidates.append(dict(g=g, points=pts, score=p.score, score_cls=p.score_cls))
-                if len(candidates) == 1:
+                if len(candidates) == 1 and not outer_sources:
                     best = candidates[0]
                     confirmed = True
                     method = 'original_roi_reinference'
                     break
                 attempts.append({'roi': list(roi), 'reason':
                                  'zero_predictions' if not predictions else
-                                 'multiple_valid_candidates' if len(candidates)>1 else 'validation_rejected',
+                                 'multiple_valid_candidates' if len(candidates)>1 else
+                                 'original_image_boundary' if candidates else 'validation_rejected',
                                  'rejected': sorted(set(rejected))})
             if not confirmed:
                 # Fail closed on competing detections or interrupted inference.
                 eligible = all(
                     a['reason'] in {'zero_predictions', 'validation_rejected'}
                     and set(a.get('rejected', ())) <= {
-                        'invalid_geometry', 'insufficient_source_coverage'}
+                        'invalid_geometry', 'insufficient_source_coverage',
+                        'insufficient_member_coverage'}
                     for a in attempts)
-                evidence = _cut_edge_evidence(group, records, tiles, width, height) if eligible else None
+                evidence = _cut_edge_evidence(group, records, tiles, width, height) if eligible and not outer_sources else None
                 if evidence:
                     best, measurements = evidence
                     confirmed = True
@@ -332,6 +402,18 @@ def reconcile(session, width, height, tiles, results, reinfer):
                 else:
                     diagnostics.append({'reason': 'reinference_failed_or_ambiguous',
                                         'sources': sources, 'roi': list(roi), 'attempts': attempts})
+                    if not any(a['reason'] in {'multiple_valid_candidates', 'cancelled', 'timed_out'}
+                               or 'overlaps_external_detection' in a.get('rejected', [])
+                               for a in attempts):
+                        duplicate = _duplicate_representative(group, records)
+                        if duplicate:
+                            representative, iou = duplicate
+                            review_representatives[len(decisions)] = representative
+                            diagnostics.append(dict(reason='duplicate_footprint_pending_review',
+                                                    sources=sources, minimum_pairwise_iou=iou,
+                                                    retained_source=representative['sources'][0]))
+            if audit:
+                audit("roi_attempts", sources=sources, attempts=attempts)
         decisions.append((group, best, sources, tids, method, confirmed))
 
     # Independently expanded crops can overlap in empty space between their
@@ -363,6 +445,9 @@ def reconcile(session, width, height, tiles, results, reinfer):
             # Groups partition the raw records. Commit one representative
             # with every source; none of its fragments enter the snapshot.
             output.append(_polygon(session, best, sources, tids, method, True))
+        elif i in review_representatives:
+            output.append(_polygon(session, review_representatives[i], sources, tids,
+                                   'duplicate_footprint_pending_review', False))
         else:
             output.extend(_pending(session, group))
     return sorted(output, key=lambda p: p['id']), diagnostics

@@ -64,8 +64,10 @@ def test_real_subpixel_cases(label, expected):
                and p["points"] == neighbor["points"] for p in output)
     target = [p for p in output if set(p["original_polygon_ids"]).intersection(sources)]
     if expected is None:
-        assert len(target) == 2
+        assert len(target) == (1 if label == "both_clipped" else 2)
         assert all(p["review_status"] == "pending_review" for p in target)
+        if label == "both_clipped":
+            assert target[0]["original_polygon_ids"] == sources
         return
     survivor, = target
     assert survivor["fusion_method"] == "cut_edge_quality_selection"

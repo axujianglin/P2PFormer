@@ -117,6 +117,47 @@ roi_boundary_truncation、overlaps_external_detection 等会指出失败证据�
 服务端不会为了减少可见轮廓数量而隐藏未解决的候选。
 本仓库没有客户端代码，新增批次接口不等于既有客户端已经改用该接口。
 
+## 批次取证和回放
+
+设置 `P2PFORMER_BATCH_DIAGNOSTICS_DIR` 可启用本机 JSONL 诊断，默认关闭。
+每个批次独立文件，`P2PFORMER_BATCH_DIAGNOSTICS_MB` 默认 16 MiB/批。
+达到上限时记录 `capacity_reached`，后续证据省略。服务不会自动清理历史文件，
+请使用仅运维可访问的目录并按磁盘容量安排归档。正常 HTTP 响应保留摘要及来源，
+详细坐标由本机文件提供。文件记录不含 API Key、权重路径或服务器异常栈。
+
+- `model_contour` 是模型返回的缩放后坐标，包括低分、坐标还原失败和已还原记录。
+  已还原记录含单次推理内的轮廓 ID，可以与 tile_id 或 ROI 上的同名 ID 关联。
+- `input_polygon` 使用切片或 ROI 局部像素坐标。`tile_geometry` 和 `roi_prediction`
+  使用原图像素坐标，记录具体有效性原因及规范化证据。
+- `inference_input` / `inference_output` 记录输入尺寸和输出数量，
+  `roi_attempts` 记录关联来源及尝试结果。取消和超时后的迟到结果不改变已冻结快照。
+- ROI 使用原图真实像素并复用单片 resize/坐标逆变换。每组最多三次，每次等待最多
+  60 秒，且受批次截止时间、`P2PFORMER_BATCH_ROI_MAX_PIXELS`（默认 1048576）和
+  `P2PFORMER_BATCH_ROI_MAX_CALLS`（默认 256）约束。原图外边界候选继续待复核。
+- 跨片候选全部两两高度一致、来源不同、无显著邻楼竞争时可只发布一个
+  `duplicate_footprint_pending_review` 代表，保存全部来源。身份合并与几何完整性分别判断。
+  残片关系使用切边、可见区域 IoU 与局部覆盖率共同验证。
+
+离线对比读取同一目录中的 `result_raw.json`、`manifest.json`、`WHU_Large.tif`，导出
+逐组 JSON 和叠加图。历史 ROI 原始输出未知，离线工具只按已记录的失败类别模拟；
+已经被拒的原始几何及未发布邻楼无法回放。
+
+```bash
+python -m tools.replay_batch_diagnostics compare /data/exported-batch /data/local-comparison
+```
+
+Linux 加载已有模型、设备和密钥配置后，先确保 GPU 有足够显存。安装回放工具使用的
+`httpx`（或已有的 `requirements/service-tests.txt`），然后执行独立本地批次回放。
+此 TIFF 为 80,882,057 字节，需将上传限额设为至少 78 MiB。
+
+```bash
+P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data/exported-batch /data/gpu-replay
+```
+
+工具会创建新批次，在同一进程内调用正式批次入口，按原图解码结果裁切并无损编码 PNG，
+导出新快照、清单和 JSONL。检查所有切片已完成、JSONL 无容量标记，并对照原快照按原图位置及
+来源检查重复和邻楼。新批次的稳定 ID 会随 session_id 变化。
+
 ### 同片完整轮廓与局部轮廓并存
 
 同一切片也可能预测出完整建筑及其内部残片。两者交集覆盖较小轮廓面积至少98%时，

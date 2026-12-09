@@ -11,7 +11,9 @@ from fastapi import Depends, File, Form, UploadFile
 from pydantic import BaseModel, StrictInt, constr
 from starlette.concurrency import run_in_threadpool
 
+from .batch_diagnostics import BatchDiagnostics
 from .fusion import ReinferenceUnavailable, pending_snapshot, reconcile
+from .predictor import P2PFormerPredictor
 
 LOGGER = logging.getLogger("p2pformer.service.batches")
 PathId = constr(strict=True, min_length=1, max_length=128,
@@ -68,7 +70,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                     tile_count=s['m'].tile_count, failures=s['failures'],
                     final=s['snapshot'] is not None)
 
-    async def predict(s, image, start_deadline):
+    async def predict(s, image, start_deadline, context):
         while (not interrupted(s) and s['snapshot'] is None
                and time.monotonic() < start_deadline):
             if state.try_start_job():
@@ -79,9 +81,24 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         try:
             if not state.model_ready:
                 raise RuntimeError('model_unavailable')
-            raw = await run_in_threadpool(
-                state.predictor.infer, np.ascontiguousarray(image), s['m'].score_threshold)
-            return build(raw, image.shape[1], image.shape[0], settings.model_name)
+            def infer():
+                audit = s['audit']
+                kwargs = {}
+                if audit:
+                    audit("inference_input", **context, input_size=[image.shape[1], image.shape[0]],
+                          score_threshold=s['m'].score_threshold)
+                if audit and isinstance(state.predictor, P2PFormerPredictor):
+                    kwargs['audit'] = lambda event, **fields: audit(event, **context, **fields)
+                raw = state.predictor.infer(
+                    np.ascontiguousarray(image), s['m'].score_threshold, **kwargs)
+                polygons = build(raw, image.shape[1], image.shape[0], settings.model_name)
+                if audit:
+                    audit("inference_output", **context, polygon_count=len(polygons))
+                    for p in polygons:
+                        audit("input_polygon", **context, polygon_id=p.id, points=p.points,
+                              score=p.score, score_cls=p.score_cls, coordinate_space="input_image_pixel")
+                return polygons
+            return await run_in_threadpool(infer)
         finally:
             state.finish_job()
 
@@ -104,31 +121,37 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         m = s['m']
         # Reconciliation runs in a worker; route all reinference through the same GPU gate.
         loop = asyncio.get_running_loop()
-        async def crop(roi):
+        async def crop(roi, sources):
             reason = interrupted(s)
             if reason:
                 return [], reason
             x0,y0,x1,y1 = roi
+            if (x1-x0)*(y1-y0) > settings.batch_roi_max_pixels:
+                return [], 'roi_pixel_limit'
+            if s['roi_calls'] >= settings.batch_roi_max_calls:
+                return [], 'roi_call_limit'
+            s['roi_calls'] += 1
             job = background(predict(s, s['original'][y0:y1, x0:x1].copy(),
-                                     time.monotonic() + 60))
+                                     time.monotonic() + 60, dict(roi=list(roi), sources=sources)))
             try:
                 return await wait_prediction(s, job, 60), None
             except TimeoutError:
                 return [], interrupted(s) or 'roi_timeout'
 
-        def reinfer(roi):
-            predictions, reason = asyncio.run_coroutine_threadsafe(crop(roi), loop).result()
+        def reinfer(roi, sources=None):
+            predictions, reason = asyncio.run_coroutine_threadsafe(crop(roi, sources), loop).result()
             if reason:
                 raise ReinferenceUnavailable(reason)
             return predictions
         try:
             polygons, diagnostics = await run_in_threadpool(
                 reconcile, m.session_id, m.width, m.height,
-                {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer)
+                {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer, s['audit'])
         except Exception:
             LOGGER.exception("Batch reconciliation failed for session %r", m.session_id)
             polygons, diagnostics = pending_snapshot(
-                m.session_id, m.width, m.height, {t.tile_id: t for t in m.tiles}, s['results'])
+                m.session_id, m.width, m.height, {t.tile_id: t for t in m.tiles},
+                s['results'], s['audit'])
             diagnostics.append({'reason': 'finalization_failed'})
         status = interrupted(s) or status
         s['status'] = status if status != 'succeeded' else (
@@ -143,6 +166,14 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                              collection_mode='replace_auto', fusion_version='2',
                              pending_review_count=sum(p['review_status'] == 'pending_review' for p in polygons))
         s['snapshot']['final'] = True
+        if s['audit']:
+            for polygon in polygons:
+                s['audit']("publication", polygon_id=polygon['id'],
+                           sources=polygon['original_polygon_ids'],
+                           fusion_method=polygon['fusion_method'],
+                           review_status=polygon['review_status'])
+            s['audit']("batch_final", status=s['status'], polygon_count=len(polygons))
+            s['audit'].finish()
         LOGGER.info(
             'Batch finalized session=%r fusion_version=2 status=%s tiles=%d/%d '
             'final_polygons=%d pending_review=%d diagnostics=%d collection_mode=replace_auto',
@@ -164,7 +195,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             if pending:
                 tid = pending[0]
                 try:
-                    job = background(predict(s, s['images'].pop(tid), s['deadline']))
+                    job = background(predict(s, s['images'].pop(tid), s['deadline'], dict(tile_id=tid)))
                     s['results'][tid] = await wait_prediction(s, job, s['m'].timeout_seconds)
                 except TimeoutError:
                     s['failures'][tid] = interrupted(s) or 'inference_timeout'
@@ -214,7 +245,16 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             return view(s)
         if len(sessions) >= 32:
             raise Error(503, 'session_capacity', 'Session capacity reached; restart after exporting results')
+        audit = None
+        if settings.batch_diagnostics_dir:
+            try:
+                audit = BatchDiagnostics(settings.batch_diagnostics_dir, m.session_id,
+                                         settings.batch_diagnostics_bytes)
+                audit("batch_manifest", manifest=payload)
+            except OSError:
+                LOGGER.warning("Could not initialize batch diagnostic recording")
         s = dict(m=m, fingerprint=fingerprint, original=pixels, images={}, hashes={}, results={}, failures={},
+                 audit=audit, roi_calls=0,
                  status='running', snapshot=None, finishing=False, stop=None,
                  deadline=time.monotonic()+m.timeout_seconds)
         sessions[m.session_id] = s

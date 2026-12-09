@@ -27,6 +27,7 @@ def restore_polygon_to_original(
     original_height: int,
     bbox_xyxy: Sequence[float] = (),
     roi_expand_scale: float = 1.0,
+    reject=None,
 ) -> List[List[float]]:
     """Undo MMDetection flip and resize for a polygon.
 
@@ -38,6 +39,8 @@ def restore_polygon_to_original(
 
     array = np.asarray(points, dtype=np.float64).reshape(-1, 2).copy()
     if not np.isfinite(array).all():
+        if reject:
+            reject("non_finite_points")
         return []
 
     image_height, image_width = image_meta["img_shape"][:2]
@@ -79,6 +82,8 @@ def restore_polygon_to_original(
         or (array[:, 1] < -tolerance_y).any()
         or (array[:, 1] > original_height + tolerance_y).any()
     ):
+        if reject:
+            reject("outside_restore_tolerance")
         return []
 
     array[:, 0] = np.clip(array[:, 0], 0.0, float(original_width))
@@ -87,6 +92,8 @@ def restore_polygon_to_original(
     if len(restored) > 1 and np.allclose(restored[0], restored[-1]):
         restored.pop()
     if len({(point[0], point[1]) for point in restored}) < 3:
+        if reject:
+            reject("fewer_than_three_distinct_points")
         return []
     return [[float(x), float(y)] for x, y in restored]
 
@@ -111,7 +118,7 @@ class P2PFormerPredictor:
         )
 
     def infer(
-        self, image_bgr: np.ndarray, score_threshold: float
+        self, image_bgr: np.ndarray, score_threshold: float, *, audit=None
     ) -> List[PredictedPolygon]:
         if self.model is None:
             raise RuntimeError("The model is not loaded")
@@ -182,14 +189,28 @@ class P2PFormerPredictor:
         below_threshold_count = 0
         invalid_polygon_count = 0
         finite_scores = []
-        for polygon, bbox in zip(polygons, bboxes):
+        for index, (polygon, bbox) in enumerate(zip(polygons, bboxes)):
             score = float(bbox[4])
+            def record(reason, polygon_id=None):
+                if audit:
+                    audit("model_contour", model_index=index, polygon_id=polygon_id,
+                          reason=reason, coordinate_space="model_resized_image_pixel",
+                          points=[[float(v) if math.isfinite(v) else None for v in point]
+                                  for point in polygon.reshape(-1, 2)],
+                          score=score if math.isfinite(score) else None,
+                          model_size=list(map(int, image_meta["img_shape"][:2][::-1])),
+                          input_size=[width, height],
+                          scale_factor=np.asarray(image_meta["scale_factor"]).reshape(-1).tolist(),
+                          flip=bool(image_meta.get("flip", False)),
+                          flip_direction=image_meta.get("flip_direction"))
             if not math.isfinite(score) or not 0.0 <= score <= 1.0:
                 invalid_score_count += 1
+                record("invalid_score")
                 continue
             finite_scores.append(score)
             if score < score_threshold:
                 below_threshold_count += 1
+                record("below_threshold")
                 continue
             points = restore_polygon_to_original(
                 polygon,
@@ -198,6 +219,7 @@ class P2PFormerPredictor:
                 height,
                 bbox_xyxy=bbox[:4],
                 roi_expand_scale=roi_expand_scale,
+                reject=record if audit else None,
             )
             if len(points) < 3:
                 invalid_polygon_count += 1
@@ -207,6 +229,7 @@ class P2PFormerPredictor:
                     points=points, score=score, score_cls=score
                 )
             )
+            record("restored", f"building_{len(predictions):04d}")
         image_height, image_width = image_meta["img_shape"][:2]
         scale_factor = np.asarray(
             image_meta["scale_factor"], dtype=np.float64

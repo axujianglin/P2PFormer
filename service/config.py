@@ -42,6 +42,10 @@ class ServiceSettings:
     protocol_version: str = "1.0"
     service_version: str = "1.0.0"
     max_concurrency: int = 1
+    batch_diagnostics_dir: Optional[Path] = None
+    batch_diagnostics_bytes: int = 16 * 1024 * 1024
+    batch_roi_max_pixels: int = 1024 * 1024
+    batch_roi_max_calls: int = 256
 
     @classmethod
     def from_env(cls) -> "ServiceSettings":
@@ -55,6 +59,7 @@ class ServiceSettings:
             os.getenv("P2PFORMER_MAX_UPLOAD_MB", "64"),
             "P2PFORMER_MAX_UPLOAD_MB",
         )
+        diagnostic_dir = os.getenv("P2PFORMER_BATCH_DIAGNOSTICS_DIR", "").strip()
         return cls(
             api_key=os.getenv("P2PFORMER_API_KEY"),
             allow_empty_api_key=allow_empty,
@@ -68,6 +73,16 @@ class ServiceSettings:
                 os.getenv("P2PFORMER_PORT", "8000"), "P2PFORMER_PORT"
             ),
             max_upload_bytes=max_upload_mb * 1024 * 1024,
+            batch_diagnostics_dir=Path(diagnostic_dir).expanduser() if diagnostic_dir else None,
+            batch_diagnostics_bytes=_parse_positive_int(
+                os.getenv("P2PFORMER_BATCH_DIAGNOSTICS_MB", "16"),
+                "P2PFORMER_BATCH_DIAGNOSTICS_MB") * 1024 * 1024,
+            batch_roi_max_pixels=_parse_positive_int(
+                os.getenv("P2PFORMER_BATCH_ROI_MAX_PIXELS", "1048576"),
+                "P2PFORMER_BATCH_ROI_MAX_PIXELS"),
+            batch_roi_max_calls=_parse_positive_int(
+                os.getenv("P2PFORMER_BATCH_ROI_MAX_CALLS", "256"),
+                "P2PFORMER_BATCH_ROI_MAX_CALLS"),
             model_version_override=(
                 os.getenv("P2PFORMER_MODEL_VERSION", "").strip() or None
             ),

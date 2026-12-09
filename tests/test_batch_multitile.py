@@ -50,8 +50,10 @@ def test_real_multitile_group(index, competing):
     sources = sorted(p["source"] for p in case["polygons"])
     target = [p for p in output if set(p["original_polygon_ids"]).intersection(sources)]
     if not case["keeper"] or competing:
-        assert len(target) == len(sources)
+        assert len(target) == (len(sources) if competing else 1)
         assert all(p["review_status"] == "pending_review" for p in target)
+        if not competing:
+            assert target[0]["original_polygon_ids"] == sources
         if competing:
             assert any(p["original_polygon_ids"] == [tid + "/neighbor"] for p in output)
         return

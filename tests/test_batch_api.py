@@ -35,6 +35,29 @@ def test_batch_idempotent_upload_and_frozen_snapshot(settings):
         assert result==wait_result(c,'s') and result['received']==1
 
 
+def test_batch_evidence_stays_out_of_http_and_records_roi_limit(settings, tmp_path):
+    from dataclasses import replace
+    from service.predictor import PredictedPolygon
+
+    settings = replace(settings, batch_diagnostics_dir=tmp_path, batch_roi_max_pixels=1)
+    predictor = MockPredictor([PredictedPolygon([[5, 2], [16, 2], [16, 16], [5, 16]], .9, .9)])
+    tiles = [dict(tile_id='a', x=0, y=0, width=16, height=20)]
+    with TestClient(create_app(settings, predictor)) as c:
+        assert create(c, tiles=tiles).is_success
+        response = c.put('/v1/auto/batches/s/tiles/a', headers={'X-API-Key': 'test-secret'},
+                         files={'image': ('a.png', image_bytes('PNG', (16, 20)))})
+        assert response.is_success
+        result = wait_result(c, 's')
+    assert result["pending_review_count"] == 1
+    assert result["diagnostics"][0]["attempts"][0]["reason"] == "roi_pixel_limit"
+    evidence, = tmp_path.glob("s-*.jsonl")
+    events = [json.loads(line) for line in evidence.read_text().splitlines()]
+    assert any(e["event"] == "input_polygon" and e["tile_id"] == "a" for e in events)
+    assert any(e["event"] == "roi_attempts" and e["sources"] == ["a/building_0001"] for e in events)
+    assert "inference_input" not in json.dumps(result)
+    assert "test-secret" not in evidence.read_text()
+
+
 def test_missing_tiles_timeout(settings):
     with TestClient(create_app(settings,MockPredictor())) as c:
         assert create(c,timeout=1).status_code==200
