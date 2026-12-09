@@ -119,7 +119,7 @@ def _cut_trace(polygon, axis, coordinate, edge):
     return trace if trace.geom_type == 'LineString' and trace.length >= 2 else None
 
 
-def _cut_edge_pair(full, fragment, tiles, width, height):
+def _cut_edge_pair(full, fragment, tiles, width, height, corroborators=()):
     tile = tiles[fragment['tile_ids'][0]]
     left, top = tile.x, tile.y
     right, bottom = left + tile.width, top + tile.height
@@ -143,13 +143,30 @@ def _cut_edge_pair(full, fragment, tiles, width, height):
         return None
     full_tile = tiles[full['tile_ids'][0]]
     margin = max(2, min(16, min(full_tile.width, full_tile.height) * .02))
-    for _, internal, endpoints, axis, _, _ in _tile_edges(full_tile, width, height):
+    orthogonal_support = []
+    for side, internal, endpoints, axis, coordinate, _ in _tile_edges(full_tile, width, height):
         if internal:
-            clearance = roof.distance(LineString(endpoints))
-            # An orthogonal edge inside the risk band is allowed only with
-            # clear separation. The roof must clear both edges on the cut axis.
-            if clearance <= (margin if axis == cut_axis else 2):
+            edge = LineString(endpoints)
+            clearance = roof.distance(edge)
+            if axis == cut_axis and clearance <= margin:
                 return None
+            if axis != cut_axis and clearance <= 2:
+                if clearance <= .5 or _cut_trace(roof, axis, coordinate, edge) is not None:
+                    return None
+                # With three or more distinct tiles, a fragment may confirm
+                # continuity across this orthogonal edge. Every fragment
+                # must still independently pass the cut and overlap checks.
+                if not corroborators:
+                    return None
+                supporting = [
+                    r['sources'][0] for r in [fragment, *corroborators]
+                    if r['g'].crosses(edge)
+                    and r['g'].intersection(roof).intersection(edge.buffer(2)).area >= 2
+                ]
+                if not supporting:
+                    return None
+                orthogonal_support.append(dict(edge=side, clearance=clearance,
+                                               sources=sorted(supporting)))
     visible = roof.intersection(box(left, top, right, bottom))
     shared = visible.intersection(partial).area
     coverage = shared / partial.area
@@ -159,25 +176,38 @@ def _cut_edge_pair(full, fragment, tiles, width, height):
     if (coverage < .9 or visible_iou < .85 or cut_overlap < 2
             or cut_overlap < .9 * trace.length or outside_fraction < .1):
         return None
-    return dict(edge=name, fragment_coverage=coverage, visible_iou=visible_iou,
+    evidence = dict(edge=name, fragment_coverage=coverage, visible_iou=visible_iou,
                       cut_length=trace.length, cut_overlap=cut_overlap,
                       cut_edge_gap=partial.distance(cut_edge),
                       cut_trace_tolerance=.5,
                       roof_fraction_outside_tile=outside_fraction,
                       retained_source=full['sources'][0])
+    if orthogonal_support:
+        evidence['orthogonal_support'] = orthogonal_support
+    return evidence
 
 
 def _cut_edge_evidence(group, records, tiles, width, height):
-    if len(group) != 2 or group[0]['tile_ids'] == group[1]['tile_ids']:
+    if len(group) < 2 or len({r['tile_ids'][0] for r in group}) != len(group):
         return None
     matches = []
-    for full, fragment in (group, group[::-1]):
-        evidence = _cut_edge_pair(full, fragment, tiles, width, height)
-        if evidence is not None:
+    for full in group:
+        fragments = sorted((r for r in group if r is not full), key=lambda r: r['sources'])
+        measurements = []
+        for fragment in fragments:
+            evidence = _cut_edge_pair(
+                full, fragment, tiles, width, height,
+                corroborators=[r for r in fragments if r is not fragment])
+            if evidence is None:
+                break
+            measurements.append(dict(evidence, fragment_source=fragment['sources'][0]))
+        else:
+            evidence = measurements[0] if len(measurements) == 1 else dict(
+                retained_source=full['sources'][0], fragments=measurements)
             matches.append((full, evidence))
     if len(matches) != 1:
         return None
-    footprint = group[0]['g'].union(group[1]['g'])
+    footprint = unary_union([r['g'] for r in group])
     if any(r['g'].distance(footprint) <= 2 for r in records
            if all(r is not member for member in group)):
         return None
@@ -330,6 +360,8 @@ def reconcile(session, width, height, tiles, results, reinfer):
     output = []
     for i, (group, best, sources, tids, method, confirmed) in enumerate(decisions):
         if confirmed and i not in conflicting:
+            # Groups partition the raw records. Commit one representative
+            # with every source; none of its fragments enter the snapshot.
             output.append(_polygon(session, best, sources, tids, method, True))
         else:
             output.extend(_pending(session, group))
