@@ -72,9 +72,11 @@ def _shared_seam(a, b):
 
 def _linked(a, b, tiles):
     ta, tb = a['tile_ids'][0], b['tile_ids'][0]
-    if ta == tb:
-        return False
     ga, gb = a['g'], b['g']
+    if ta == tb:
+        # The model can produce a roof and a nested fragment in one tile.
+        # Containment is candidate evidence only; require crop verification.
+        return ga.intersection(gb).area >= .98 * min(ga.area, gb.area)
     if ga.intersection(gb).area >= .5 * min(ga.area, gb.area):
         return True
     if not (a['clipped'] and b['clipped'] and ga.distance(gb) <= 1):
@@ -88,7 +90,7 @@ def _linked(a, b, tiles):
 
 def reconcile(session, width, height, tiles, results, reinfer):
     records, diagnostics = _records(width, height, tiles, results)
-    # Geometry overlap AND distinct tile provenance; bbox contact alone is never evidence.
+    # Polygon overlap and tile provenance; bbox contact alone is never evidence.
     groups = []
     unseen = set(range(len(records)))
     while unseen:
@@ -117,11 +119,18 @@ def reconcile(session, width, height, tiles, results, reinfer):
         method = 'single' if len(group) == 1 else 'quality_selection'
         # A cross-tile chain with two separate detections from one tile
         # can bridge adjacent roofs. Do not automatically collapse it.
-        same_tile_ambiguity = len(tids) != len(group)
+        repeated_tile = len(tids) != len(group)
+        same_tile_ambiguity = any(
+            a['tile_ids'] == b['tile_ids'] and
+            a['g'].intersection(b['g']).area < .98 * min(a['g'].area, b['g'].area)
+            for i, a in enumerate(group) for b in group[i+1:])
         if same_tile_ambiguity:
             decisions.append((group, best, sources, tids, method, False))
             diagnostics.append({'reason': 'multiple_detections_in_tile', 'sources': sources})
             continue
+        if repeated_tile:
+            # Nested same-tile hypotheses are not independent corroboration.
+            confirmed = False
         if not confirmed:
             union = unary_union([r['g'] for r in group])
             x0, y0, x1, y1 = union.bounds

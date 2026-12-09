@@ -155,3 +155,38 @@ def test_independent_reinferences_cannot_publish_conflicting_replacements():
     assert len(output) == 2
     assert all(p['review_status'] == 'pending_review' for p in output)
     assert diagnostics == [{'reason': 'conflicting_reinference', 'sources': ['a/p', 'b/p']}]
+
+def test_same_tile_complete_and_fragment_replaced_together():
+    tiles = {'a': tile(0, 120)}
+    calls = []
+
+    def re(roi):
+        calls.append(roi)
+        return [rect(30-roi[0], 20-roi[1], 70-roi[0], 60-roi[1])]
+
+    results = {'a': [rect(30, 20, 70, 60, 'full', .8),
+                     rect(30, 20, 70, 40, 'fragment', .99)]}
+    output, diagnostics = fuse(results, tiles, re)
+    assert calls and not diagnostics and len(output) == 1
+    assert output[0]['original_polygon_ids'] == ['a/fragment', 'a/full']
+    assert output[0]['fusion_method'] == 'original_roi_reinference'
+    assert output[0]['points'] == [[30,20],[70,20],[70,60],[30,60]]
+    reversed_output, _ = fuse({'a': list(reversed(results['a']))}, tiles, re)
+    assert reversed_output == output
+
+
+def test_same_tile_nested_failure_keeps_traceable_pending_candidates():
+    results = {'a': [rect(30,20,70,60,'full'), rect(30,20,70,40,'fragment')]}
+    output, diagnostics = fuse(results, {'a': tile(0,120)})
+    assert len(output) == 2 and diagnostics
+    assert all(p['review_status'] == 'pending_review' for p in output)
+
+
+def test_same_tile_neighbors_do_not_trigger_reinference():
+    def re(roi):
+        pytest.fail('Separate buildings must stay separate')
+    output, diagnostics = fuse(
+        {'a': [rect(20,20,40,40,'left'),rect(45,20,65,40,'right')]},
+        {'a': tile(0,120)}, re)
+    assert len(output) == 2 and not diagnostics
+    assert all(p['review_status'] == 'confirmed' for p in output)
