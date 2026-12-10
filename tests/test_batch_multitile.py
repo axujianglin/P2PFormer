@@ -64,7 +64,7 @@ def test_real_multitile_group(index, competing):
     assert polygon["points"] == next(p["points"] for p in case["polygons"]
                                      if p["source"] == case["keeper"])
     assert polygon["fusion_method"] == "cut_edge_quality_selection"
-    audit, = diagnostics
+    audit = next(d for d in diagnostics if d['reason'] == 'cut_edge_quality_selection')
     assert audit["attempts"] == case["attempts"]
     assert len(audit["evidence"]["fragments"]) == 2
     assert all(e["orthogonal_support"] for e in audit["evidence"]["fragments"])

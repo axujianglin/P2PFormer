@@ -27,8 +27,8 @@ def test_complete_duplicate_quality_order_and_stable_ids():
 
 def test_complete_replaces_truncated():
     out,d=fuse({'a':[rect(50,20,80,50)],'b':[rect(10,20,50,50)]})
-    assert len(out)==1 and not d
-    assert out[0]['fusion_method']=='duplicate_selection'
+    assert len(out)==1 and d[0]['reason']=='complete_fragment_selection'
+    assert out[0]['fusion_method']=='complete_fragment_selection'
 
 
 def test_overlap_continuation_replaces_all_without_reinference():

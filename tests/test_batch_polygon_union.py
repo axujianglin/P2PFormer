@@ -84,3 +84,50 @@ def test_conflicting_source_replay_stays_pending():
     assert len(polygons) == 1
     assert polygons[0]['review_status'] == 'pending_review'
     assert diagnostics[0]['reason'] == 'conflicting_source_result'
+
+
+def test_complete_roof_explains_small_fragments_and_same_tile_duplicate():
+    tiles = {'a': tile(0, 125), 'b': tile(85, 65), 'c': tile(90, 60)}
+    full = rect(20, 20, 95, 60, 'full', .95)
+    duplicate = rect(20, 20, 95, 60, 'duplicate', .8)
+    results = {'a': [full, duplicate], 'b': [rect(.4, 20, 10, 60)],
+               'c': [rect(.25, 20, 5, 60)]}
+    stats = {}
+    polygons, diagnostics = reconcile('batch', 150, 100, tiles, results,
+        lambda roi: pytest.fail('The complete observation already explains all fragments'),
+        path_stats=stats)
+    polygon, = polygons
+    assert polygon['points'] == full.points
+    assert polygon['fusion_method'] == 'complete_fragment_selection'
+    assert polygon['original_polygon_ids'] == ['a/duplicate', 'a/full', 'b/p', 'c/p']
+    assert stats['complete_fragment']['published'] == 1
+    assert len(diagnostics[0]['evidence']) == 3
+
+
+def test_corner_of_four_tiles_uses_union_and_keeps_nearby_roof():
+    tiles, results = {}, {}
+    for name, x, y in [('a', 0, 0), ('b', 75, 0), ('c', 0, 50), ('d', 75, 50)]:
+        tiles[name] = SimpleNamespace(x=x, y=y, width=75, height=50)
+        bounds = box(45, 20, 100, 75).intersection(box(x, y, x+75, y+50)).bounds
+        a, b, c, d = bounds
+        results[name] = [rect(a-x, b-y, c-x, d-y)]
+    results['a'].append(rect(20, 20, 40, 40, 'neighbor'))
+    output, _ = run(tiles, results, lambda roi: pytest.fail('No ROI needed'))
+    by_method = {p['fusion_method']: p for p in output}
+    assert len(output) == 2
+    assert Polygon(by_method['polygon_union']['points']).equals(box(45, 20, 100, 75))
+    assert by_method['polygon_union']['tile_ids'] == ['a', 'b', 'c', 'd']
+    assert Polygon(by_method['single']['points']).equals(box(20, 20, 40, 40))
+
+
+def test_vertical_overlap_uses_manifest_and_tracks_union_path():
+    tiles = {'a': SimpleNamespace(x=0, y=0, width=150, height=54),
+             'b': SimpleNamespace(x=0, y=42, width=150, height=58)}
+    stats = {}
+    output, diagnostics = reconcile('batch', 150, 100, tiles, {
+        'a': [rect(45, 20, 85, 54)], 'b': [rect(45, 0, 85, 36)]},
+        lambda roi: pytest.fail('Verified overlap must bypass ROI'), path_stats=stats)
+    polygon, = output
+    assert Polygon(polygon['points']).equals(box(45, 20, 85, 78))
+    assert stats['polygon_union']['published'] == 1
+    assert diagnostics[-1]['evidence']['matches'][0]['shared_area'] == 480

@@ -12,7 +12,7 @@ from pydantic import BaseModel, StrictInt, constr
 from starlette.concurrency import run_in_threadpool
 
 from .batch_diagnostics import BatchDiagnostics
-from .fusion import ReinferenceUnavailable, pending_snapshot, reconcile
+from .fusion import FUSION_BUILD, ReinferenceUnavailable, pending_snapshot, reconcile
 from .predictor import P2PFormerPredictor
 
 LOGGER = logging.getLogger("p2pformer.service.batches")
@@ -143,10 +143,12 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             if reason:
                 raise ReinferenceUnavailable(reason)
             return predictions
+        fusion_paths = {}
         try:
             polygons, diagnostics = await run_in_threadpool(
                 reconcile, m.session_id, m.width, m.height,
-                {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer, s['audit'])
+                {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer, s['audit'],
+                settings.batch_boundary_tolerance_px, fusion_paths)
         except Exception:
             LOGGER.exception("Batch reconciliation failed for session %r", m.session_id)
             polygons, diagnostics = pending_snapshot(
@@ -157,6 +159,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         s['status'] = status if status != 'succeeded' else (
             'partial_failed' if s['failures'] or any(
                 d['reason'] not in {'cut_edge_quality_selection', 'polygon_union',
+                                    'complete_fragment_selection', 'duplicate_selection',
                                     'polygon_union_rejected'} for d in diagnostics
             ) or any(p['review_status'] == 'pending_review' for p in polygons) else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
@@ -165,6 +168,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                              image=dict(width=m.width, height=m.height),
                              summary=dict(polygon_count=len(polygons), score_threshold=m.score_threshold),
                              collection_mode='replace_auto', fusion_version='2',
+                             fusion_build=FUSION_BUILD, fusion_paths=fusion_paths,
                              pending_review_count=sum(p['review_status'] == 'pending_review' for p in polygons))
         s['snapshot']['final'] = True
         if s['audit']:
@@ -173,7 +177,8 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                            sources=polygon['original_polygon_ids'],
                            fusion_method=polygon['fusion_method'],
                            review_status=polygon['review_status'])
-            s['audit']("batch_final", status=s['status'], polygon_count=len(polygons))
+            s['audit']("batch_final", status=s['status'], polygon_count=len(polygons),
+                       fusion_build=FUSION_BUILD, fusion_paths=fusion_paths)
             s['audit'].finish()
         LOGGER.info(
             'Batch finalized session=%r fusion_version=2 status=%s tiles=%d/%d '

@@ -8,6 +8,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import linemerge, unary_union
 from shapely.validation import explain_validity
 
+FUSION_BUILD = "three-path-stitch-v1"
 
 def stable_id(session, sources):
     return 'building_' + hashlib.sha256(json.dumps([session, sorted(sources)], separators=(',', ':')).encode()).hexdigest()[:24]
@@ -124,14 +125,14 @@ def _linked(a, b, tiles, width, height):
     shared = ga.intersection(gb).area
     if shared >= .5 * min(ga.area, gb.area):
         return True
-    if not (a['clipped'] and b['clipped']):
+    if not (a['clipped'] or b['clipped']):
         return False
     if ga.distance(gb) > 1:
         return False
     seam = _shared_seam(tiles[ta], tiles[tb])
     # Fragments from adjacent tiles must meet along an actual shared edge.
     # A point contact or a near miss elsewhere is insufficient.
-    if seam is not None and ga.distance(gb) <= 1:
+    if seam is not None and a['clipped'] and b['clipped'] and ga.distance(gb) <= 1:
         return seam.intersection(ga.buffer(.5)).intersection(gb.buffer(.5)).length >= 2
     if shared:
         return bool(_stitch_pair(a, b, _internal_cuts(a, tiles[ta], width, height),
@@ -150,7 +151,7 @@ def _tile_edges(tile, width, height):
     ]
 
 
-def _cut_trace(polygon, axis, coordinate, edge):
+def _cut_trace(polygon, axis, coordinate, edge, tolerance=.5):
     """Project one continuous boundary run from the subpixel band onto its edge."""
     points = list(polygon.exterior.coords)
     segments = []
@@ -158,7 +159,7 @@ def _cut_trace(polygon, axis, coordinate, edge):
         offsets = abs(a[axis] - coordinate), abs(b[axis] - coordinate)
         along = 1 - axis
         length = abs(a[along] - b[along])
-        if max(offsets) <= .5 and length > 0 and abs(a[axis] - b[axis]) <= .1 * length:
+        if max(offsets) <= tolerance and length > 0 and abs(a[axis] - b[axis]) <= .1 * length:
             projected = [list(a), list(b)]
             projected[0][axis] = projected[1][axis] = coordinate
             segments.append(LineString(projected))
@@ -214,19 +215,23 @@ def _stitch_pair(a, b, cuts_a, cuts_b):
         shared = va.intersection(vb).area
         visible_area = va.union(vb).area
         iou = shared / visible_area if visible_area else 0
+        coverage = min(shared / va.area, shared / vb.area) if va.area and vb.area else 0
         matches = []
-        if iou >= .9:
+        compatible = iou >= .9 or (coverage >= .9 and
+                       va.boundary.hausdorff_distance(vb.boundary) <= 2)
+        if compatible and shared >= 4:
             for first, partner in ((cuts_a, gb), (cuts_b, ga)):
                 if any(partner.intersection(trace).length >= .98 * trace.length
                        and partner.bounds[axis] < value < partner.bounds[axis+2]
                        and trace.difference(partner.boundary).length >= .9 * trace.length
                        for trace, axis, value, _ in first.values()):
                     matches.append(True)
-        if len(matches) == 2:
-            return dict(kind='overlap_continuation', common_iou=iou, shared_area=shared)
+        if matches:
+            return dict(kind='overlap_continuation', common_iou=iou, shared_area=shared,
+                        common_min_coverage=coverage, continuing_directions=len(matches))
         # Comparable observations which do not agree must not be linked
         # indirectly through a third tile.
-        return False if visible_area and iou < .9 else None
+        return False if visible_area and not compatible else None
     if common.geom_type == 'LineString' and common.length >= 2:
         for ta, axis, value, direction in cuts_a.values():
             for tb, bx, bv, bd in cuts_b.values():
@@ -249,11 +254,13 @@ def _canonical_ring(polygon):
 
 def _stitch(group, records, tiles, width, height):
     """Return one lossless exterior or a reason to use the existing fallback."""
-    if len(group) < 2 or len({r['tile_ids'][0] for r in group}) != len(group):
-        return None, None
+    if len(group) < 2:
+        return None, dict(reason='single_observation')
+    if len({r['tile_ids'][0] for r in group}) != len(group):
+        return None, dict(reason='repeated_tile_needs_identity_check')
     cuts = [_internal_cuts(r, tiles[r['tile_ids'][0]], width, height) for r in group]
-    if not all(cuts):
-        return None, None
+    if not any(cuts):
+        return None, dict(reason='no_internal_cut_evidence')
     connected = {i: set() for i in range(len(group))}
     evidence = []
     inconsistent = False
@@ -431,7 +438,83 @@ def _duplicate_representative(group, records):
     return best, minimum_iou
 
 
-def reconcile(session, width, height, tiles, results, reinfer, audit=None):
+def _complete_fragment_pair(full, part, tiles, width, height, tolerance):
+    roof, fragment = full['g'], part['g']
+    if full['tile_ids'] == part['tile_ids']:
+        iou = roof.intersection(fragment).area / roof.union(fragment).area
+        if iou >= .95 and roof.boundary.hausdorff_distance(fragment.boundary) <= tolerance:
+            return dict(kind='same_tile_duplicate', iou=iou)
+        return None
+    if full['tile_box'].intersection(part['tile_box']).area == 0:
+        return None
+    visible = roof.intersection(part['tile_box'])
+    if visible.geom_type != 'Polygon' or visible.area < 16 or roof.area - visible.area < 16:
+        return None
+    shared = visible.intersection(fragment).area
+    boundary_error = visible.boundary.hausdorff_distance(fragment.boundary)
+    if shared < 16 or shared < .9 * fragment.area or boundary_error > tolerance:
+        return None
+    tile = tiles[part['tile_ids'][0]]
+    cuts = []
+    for name, internal, endpoints, axis, coordinate, direction in _tile_edges(tile, width, height):
+        if not internal:
+            continue
+        edge = LineString(endpoints)
+        trace = _cut_trace(fragment, axis, coordinate, edge, tolerance)
+        if trace is None:
+            continue
+        extension = direction * (roof.bounds[axis + (2 if direction > 0 else 0)] - coordinate)
+        supported = roof.intersection(trace).length
+        if extension >= 2 and supported >= .9 * trace.length:
+            cuts.append(dict(edge=name, length=trace.length, supported_length=supported))
+    if not cuts:
+        return None
+    return dict(kind='visible_fragment', visible_area=visible.area,
+                fragment_coverage=shared / fragment.area,
+                visible_iou=shared / visible.union(fragment).area,
+                boundary_error_px=boundary_error, tolerance_px=tolerance, cuts=cuts)
+
+
+def _select_complete(group, records, tiles, width, height, tolerance):
+    complete = [r for r in group if not r['clipped'] and not _has_outer_cut(r['g'], width, height)]
+    if not complete:
+        return None, 'no_complete_candidate'
+    matches = []
+    for roof in complete:
+        evidence = []
+        for other in group:
+            if other is roof:
+                continue
+            item = _complete_fragment_pair(roof, other, tiles, width, height, tolerance)
+            if not item:
+                iou = roof['g'].intersection(other['g']).area / roof['g'].union(other['g']).area
+                distance = roof['g'].boundary.hausdorff_distance(other['g'].boundary)
+                if (any(other is r for r in complete) and iou >= .8 and distance <= tolerance
+                        and roof['tile_box'].intersection(other['tile_box']).area > 0):
+                    item = dict(kind='complete_duplicate', iou=iou, boundary_error_px=distance)
+            if not item:
+                break
+            evidence.append(dict(item, source=other['sources'][0]))
+        else:
+            if any(r['g'].intersection(roof['g']).area >= .05 * min(r['g'].area, roof['g'].area)
+                   for r in records if all(r is not member for member in group)):
+                continue
+            matches.append((roof, evidence))
+    if not matches:
+        return None, 'source_geometry_or_neighbor_conflict'
+    # Every complete alternative must agree directly with every other
+    # complete alternative, even when a third contour overlaps them both.
+    for a, b in combinations(complete, 2):
+        iou = a['g'].intersection(b['g']).area / a['g'].union(b['g']).area
+        if iou < .8 or a['g'].boundary.hausdorff_distance(b['g'].boundary) > tolerance:
+            return None, 'competing_complete_candidates'
+    return min(matches, key=lambda pair: (
+        sum(e.get('boundary_error_px', 0) for e in pair[1]),
+        -pair[0]['score'], pair[0]['sources'])), None
+
+
+def reconcile(session, width, height, tiles, results, reinfer, audit=None,
+              boundary_tolerance=3., path_stats=None):
     records, diagnostics = _records(width, height, tiles, results, audit)
     conflicted_sources = {src for d in diagnostics if d['reason'] == 'conflicting_source_result'
                           for src in d['sources']}
@@ -454,6 +537,20 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
     fallbacks = {}
     review_representatives = {}
     image_boundary = box(0, 0, width, height).boundary
+    recorded_paths = set()
+
+    def decision(path, status, reason, sources, evidence=None):
+        if path_stats is not None:
+            counts = path_stats.setdefault(path, dict(candidates=0, attempted=0, accepted=0, reasons={}))
+            key = path, tuple(sources)
+            counts['candidates'] += key not in recorded_paths
+            recorded_paths.add(key)
+            counts['attempted'] += status != 'skipped'
+            counts['accepted'] += status == 'accepted'
+            counts['reasons'][reason] = counts['reasons'].get(reason, 0) + 1
+        if audit:
+            audit('fusion_path', path=path, status=status, reason=reason,
+                  sources=sources, evidence=evidence)
     for group in groups:
         sources = sorted(s for r in group for s in r['sources'])
         tids = sorted({t for r in group for t in r['tile_ids']})
@@ -478,12 +575,46 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             a['g'].intersection(b['g']).area < .98 * min(a['g'].area, b['g'].area)
             for i, a in enumerate(group) for b in group[i+1:])
         if same_tile_ambiguity:
+            for path in ('duplicate_selection', 'complete_fragment', 'polygon_union'):
+                decision(path, 'skipped', 'multiple_detections_in_tile', sources)
             decisions.append((group, best, sources, tids, method, False))
             diagnostics.append({'reason': 'multiple_detections_in_tile', 'sources': sources})
             continue
         if conflicted_sources.intersection(sources):
+            for path in ('duplicate_selection', 'complete_fragment', 'polygon_union'):
+                decision(path, 'skipped', 'conflicting_source_result', sources)
             decisions.append((group, best, sources, tids, method, False))
             continue
+        if len(group) > 1 and not outer_sources:
+            selected, reason = _select_complete(group, records, tiles, width, height,
+                                                boundary_tolerance)
+            if selected:
+                winner, evidence = selected
+                path = ('complete_fragment' if any(e['kind'] == 'visible_fragment' for e in evidence)
+                        else 'duplicate_selection')
+                decision(path, 'accepted', 'all_sources_agree', sources, evidence)
+                decision('duplicate_selection' if path == 'complete_fragment' else 'complete_fragment',
+                         'skipped', 'other_selection_path_accepted', sources)
+                decision('polygon_union', 'skipped', 'complete_outline_selected', sources)
+                if path == 'complete_fragment':
+                    diagnostics.append(dict(reason='complete_fragment_selection', sources=sources,
+                                            retained_source=winner['sources'][0], evidence=evidence))
+                elif path_stats is not None:
+                    diagnostics.append(dict(reason='duplicate_selection', sources=sources,
+                                            retained_source=winner['sources'][0], evidence=evidence))
+                decisions.append((group, {**winner, 'points': _canonical_ring(winner['g'])},
+                                  sources, tids, 'complete_fragment_selection' if
+                                  path == 'complete_fragment' else path, True))
+                continue
+            for path in ('duplicate_selection', 'complete_fragment'):
+                decision(path, 'rejected', reason, sources)
+            # Keep the historical high-containment route only when the
+            # stronger completeness check did not find a competing roof.
+            if (reason == 'competing_complete_candidates' or any(
+                    r['g'].intersection(best['g']).area >= .05 * min(r['g'].area, best['g'].area)
+                    for r in records if all(r is not member for member in group))) or sum(
+                    not r['clipped'] for r in group) > 1:
+                confirmed = False
         if repeated_tile:
             # Nested same-tile hypotheses are not independent corroboration.
             confirmed = False
@@ -491,11 +622,21 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             # Already reconciled within the available image. A crop cannot
             # recover pixels beyond the image; do not consume the ROI budget.
             review_representatives[len(decisions)] = (best, 'original_image_boundary')
+            if len(group) > 1:
+                for path in ('duplicate_selection', 'complete_fragment', 'polygon_union'):
+                    decision(path, 'skipped', 'image_boundary_review', sources)
             decisions.append((group, best, sources, tids, method, False))
             continue
+        if confirmed and len(group) > 1:
+            decision('duplicate_selection', 'accepted', 'legacy_coverage_selection', sources)
+            decision('polygon_union', 'skipped', 'complete_outline_selected', sources)
         if not confirmed:
             stitched, evidence = _stitch(group, records, tiles, width, height)
             if evidence:
+                decision('polygon_union', 'accepted' if stitched else
+                         'skipped' if evidence['reason'] in {'single_observation',
+                         'repeated_tile_needs_identity_check', 'no_internal_cut_evidence'}
+                         else 'rejected', evidence['reason'], sources, evidence)
                 if audit:
                     audit("seam_match", sources=sources, evidence=evidence)
                 if stitched:
@@ -505,7 +646,10 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                     diagnostics.append(dict(reason='polygon_union', sources=sources, evidence=evidence))
                     decisions.append((group, stitched, sources, tids, 'polygon_union', True))
                     continue
-                diagnostics.append(dict(reason='polygon_union_rejected', sources=sources, evidence=evidence))
+                if (evidence['reason'] not in {'single_observation', 'repeated_tile_needs_identity_check',
+                                                'no_internal_cut_evidence'}
+                        and (path_stats is not None or evidence['matches'])):
+                    diagnostics.append(dict(reason='polygon_union_rejected', sources=sources, evidence=evidence))
                 if (evidence['reason'] in {'competing_seam_matches', 'union_has_external_competitor',
                                            'union_has_unrepresentable_holes'}
                         or (evidence['reason'] == 'inconsistent_overlap' and evidence['matches'])):
@@ -614,6 +758,10 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
                                                     retained_source=representative['sources'][0]))
             if audit:
                 audit("roi_attempts", sources=sources, attempts=attempts)
+            decision('original_roi_reinference',
+                     'accepted' if method == 'original_roi_reinference' else 'rejected',
+                     'validated_roi' if method == 'original_roi_reinference' else attempts[-1]['reason'],
+                     sources)
         decisions.append((group, best, sources, tids, method, confirmed))
 
     # Independently expanded crops can overlap in empty space between their
@@ -661,4 +809,11 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None):
             output.append(_polygon(session, representative, sources, tids, review_method, False))
         else:
             output.extend(_pending(session, group))
+    if path_stats is not None:
+        for path, method in (('duplicate_selection', 'duplicate_selection'),
+                             ('complete_fragment', 'complete_fragment_selection'),
+                             ('polygon_union', 'polygon_union'),
+                             ('original_roi_reinference', 'original_roi_reinference')):
+            counts = path_stats.setdefault(path, dict(candidates=0, attempted=0, accepted=0, reasons={}))
+            counts['published'] = sum(p['fusion_method'] == method for p in output)
     return sorted(output, key=lambda p: p['id']), diagnostics

@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from shapely.geometry import Polygon
 
 from service.batch_diagnostics import BatchDiagnostics
 from service.fusion import _validated_geometry, reconcile
@@ -10,7 +11,7 @@ from tools.replay_batch_diagnostics import replay_group
 
 
 @pytest.mark.parametrize("group, count", [(6, 1), (8, 1), (23, 1), (33, 1), (39, 2),
-                                         (13, 2), (48, 2), (17, 1), (41, 1), (49, 1), (50, 1)])
+                                         (13, 1), (48, 2), (17, 1), (41, 1), (49, 1), (50, 1)])
 def test_saved_geometry_group(group, count):
     fixture = Path(__file__).with_name("data") / "batch_99c06683_regression.json"
     data = json.loads(fixture.read_text(encoding="utf-8"))
@@ -23,7 +24,13 @@ def test_saved_geometry_group(group, count):
     assert len(polygons) == count
     assert {src for p in polygons for src in p["original_polygon_ids"]} == {
         src for p in case["members"] for src in p["original_polygon_ids"]}
-    assert all(p["review_status"] == "pending_review" for p in polygons)
+    if group == 13:
+        p, = polygons
+        assert p["fusion_method"] == "complete_fragment_selection"
+        full = max(case["members"], key=lambda item: Polygon(item["points"]).area)
+        assert Polygon(p["points"]).equals(Polygon(full["points"]))
+    else:
+        assert all(p["review_status"] == "pending_review" for p in polygons)
     if group in {17, 41, 49, 50}:
             expected = ("near_image_boundary_unverified" if group == 17
                         else "original_image_boundary_evidence")

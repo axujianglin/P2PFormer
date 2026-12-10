@@ -70,10 +70,15 @@ def test_real_subpixel_cases(label, expected):
             assert target[0]["original_polygon_ids"] == sources
         return
     survivor, = target
-    assert survivor["fusion_method"] == "cut_edge_quality_selection"
+    method = "complete_fragment_selection" if label == "holdout" else "cut_edge_quality_selection"
+    assert survivor["fusion_method"] == method
     assert survivor["original_polygon_ids"] == sources
     assert survivor["tile_ids"] == sorted(src.split("/")[0] for src in sources)
-    assert survivor["points"] == next(p["points"] for p in case["pair"]
-                                      if p["original_polygon_ids"] == [expected])
-    audit = next(d for d in diagnostics if d["sources"] == sources)
-    assert audit["attempts"] == case["attempts"]
+    from shapely.geometry import Polygon
+    assert Polygon(survivor["points"]).equals(Polygon(next(
+        p["points"] for p in case["pair"] if p["original_polygon_ids"] == [expected])))
+    audit = next(d for d in diagnostics if d["reason"] == method)
+    if method == "cut_edge_quality_selection":
+        assert audit["attempts"] == case["attempts"]
+    else:
+        assert audit["evidence"][0]["kind"] == "visible_fragment"
