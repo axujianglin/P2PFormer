@@ -8,7 +8,9 @@ from shapely.geometry.polygon import orient
 from shapely.ops import linemerge, unary_union
 from shapely.validation import explain_validity
 
-FUSION_BUILD = "three-path-stitch-v1"
+from .config import DEFAULT_BATCH_SMALLER_COVERAGE
+
+FUSION_BUILD = "direct-containment-v1"
 
 def stable_id(session, sources):
     return 'building_' + hashlib.sha256(json.dumps([session, sorted(sources)], separators=(',', ':')).encode()).hexdigest()[:24]
@@ -438,21 +440,31 @@ def _duplicate_representative(group, records):
     return best, minimum_iou
 
 
-def _complete_fragment_pair(full, part, tiles, width, height, tolerance):
+def _overlap_evidence(a, b):
+    shared = a.intersection(b).area
+    return dict(representative_area=a.area, candidate_area=b.area, intersection_area=shared,
+                representative_coverage=shared/a.area, candidate_coverage=shared/b.area,
+                smaller_coverage=shared/min(a.area, b.area),
+                iou=shared/(a.area+b.area-shared))
+
+
+def _complete_fragment_pair(full, part, tiles, width, height, tolerance, min_coverage):
     roof, fragment = full['g'], part['g']
-    if full['tile_ids'] == part['tile_ids']:
-        iou = roof.intersection(fragment).area / roof.union(fragment).area
-        if iou >= .95 and roof.boundary.hausdorff_distance(fragment.boundary) <= tolerance:
-            return dict(kind='same_tile_duplicate', iou=iou)
+    overlap = _overlap_evidence(roof, fragment)
+    if overlap['smaller_coverage'] < min_coverage:
         return None
+    if full['tile_ids'] == part['tile_ids']:
+        distance = roof.boundary.hausdorff_distance(fragment.boundary)
+        if overlap['iou'] >= .95 and distance <= tolerance:
+            return dict(overlap, kind='same_tile_duplicate', boundary_error_px=distance)
     if full['tile_box'].intersection(part['tile_box']).area == 0:
         return None
     visible = roof.intersection(part['tile_box'])
-    if visible.geom_type != 'Polygon' or visible.area < 16 or roof.area - visible.area < 16:
+    if visible.geom_type != 'Polygon' or visible.area < 16 or roof.area <= fragment.area:
         return None
     shared = visible.intersection(fragment).area
     boundary_error = visible.boundary.hausdorff_distance(fragment.boundary)
-    if shared < 16 or shared < .9 * fragment.area or boundary_error > tolerance:
+    if shared < 16 or shared < min_coverage * fragment.area:
         return None
     tile = tiles[part['tile_ids'][0]]
     cuts = []
@@ -467,44 +479,81 @@ def _complete_fragment_pair(full, part, tiles, width, height, tolerance):
         supported = roof.intersection(trace).length
         if extension >= 2 and supported >= .9 * trace.length:
             cuts.append(dict(edge=name, length=trace.length, supported_length=supported))
-    if not cuts:
-        return None
-    return dict(kind='visible_fragment', visible_area=visible.area,
+    # The maximum error is useful evidence, but an isolated short spike
+    # must not override agreement along the rest of the visible perimeter.
+    visible_support = min(
+        visible.boundary.intersection(fragment.boundary.buffer(tolerance)).length / visible.length,
+        fragment.boundary.intersection(visible.boundary.buffer(tolerance)).length / fragment.length)
+    if not (cuts and roof.area - visible.area >= 16 and
+            (boundary_error <= tolerance or visible_support >= .9)):
+        # Without a cut, demand a nearly nested fragment that reuses the
+        # parent's exterior. Interior roofs and attached wings lack this
+        # level of shared perimeter (for example the saved G48 case).
+        perimeter_support = fragment.boundary.intersection(
+            roof.boundary.buffer(tolerance)).length / fragment.length
+        if (overlap['candidate_coverage'] < .98 or perimeter_support < .85
+                or fragment.difference(roof.buffer(tolerance)).area > 1e-8):
+            return None
+        return dict(overlap, kind='visible_fragment', relation='shared_exterior_containment',
+                    perimeter_support=perimeter_support, tolerance_px=tolerance, cuts=cuts)
+    return dict(overlap, kind='visible_fragment', relation='tile_cut_containment', visible_area=visible.area,
                 fragment_coverage=shared / fragment.area,
                 visible_iou=shared / visible.union(fragment).area,
-                boundary_error_px=boundary_error, tolerance_px=tolerance, cuts=cuts)
+                boundary_error_px=boundary_error, visible_boundary_support=visible_support,
+                tolerance_px=tolerance, cuts=cuts)
 
 
-def _select_complete(group, records, tiles, width, height, tolerance):
+def _select_complete(group, records, tiles, width, height, tolerance, min_coverage):
     complete = [r for r in group if not r['clipped'] and not _has_outer_cut(r['g'], width, height)]
     if not complete:
         return None, 'no_complete_candidate'
     matches = []
+    ambiguous_bridge = any(
+        left['g'].intersection(right['g']).area == 0
+        and envelope['g'].intersection(left['g']).area >= min_coverage * left['g'].area
+        and envelope['g'].intersection(right['g']).area >= min_coverage * right['g'].area
+        and envelope['g'].area > max(left['g'].area, right['g'].area)
+        for envelope in complete
+        for left, right in combinations([r for r in group if r is not envelope], 2))
     for roof in complete:
         evidence = []
         for other in group:
             if other is roof:
                 continue
-            item = _complete_fragment_pair(roof, other, tiles, width, height, tolerance)
+            item = _complete_fragment_pair(roof, other, tiles, width, height, tolerance, min_coverage)
             if not item:
                 iou = roof['g'].intersection(other['g']).area / roof['g'].union(other['g']).area
                 distance = roof['g'].boundary.hausdorff_distance(other['g'].boundary)
                 if (any(other is r for r in complete) and iou >= .8 and distance <= tolerance
                         and roof['tile_box'].intersection(other['tile_box']).area > 0):
-                    item = dict(kind='complete_duplicate', iou=iou, boundary_error_px=distance)
+                    item = dict(_overlap_evidence(roof['g'], other['g']),
+                                kind='complete_duplicate', boundary_error_px=distance)
             if not item:
                 break
-            evidence.append(dict(item, source=other['sources'][0]))
+            evidence.append(dict(item, source=other['sources'][0],
+                                 candidate_tile_extent=list(other['tile_box'].bounds),
+                                 candidate_near_internal_edge=other['clipped']))
         else:
-            if any(r['g'].intersection(roof['g']).area >= .05 * min(r['g'].area, roof['g'].area)
+            unsupported_fragments = [
+                other for other in group for item in evidence
+                if other['sources'][0] == item['source']
+                and item.get('relation') == 'shared_exterior_containment'
+            ]
+            if any(other is not roof and other is not fragment
+                   and fragment['g'].intersection(other['g']).area == 0
+                   for fragment in unsupported_fragments for other in group):
+                ambiguous_bridge = True
+                continue
+            if any(r['g'].intersection(roof['g']).area >= .5 * r['g'].area
                    for r in records if all(r is not member for member in group)):
                 continue
             matches.append((roof, evidence))
     if not matches:
-        return None, 'source_geometry_or_neighbor_conflict'
+        return None, ('disjoint_containment_competitors' if ambiguous_bridge
+                      else 'source_geometry_or_neighbor_conflict')
     # Every complete alternative must agree directly with every other
     # complete alternative, even when a third contour overlaps them both.
-    for a, b in combinations(complete, 2):
+    for (a, _), (b, _) in combinations(matches, 2):
         iou = a['g'].intersection(b['g']).area / a['g'].union(b['g']).area
         if iou < .8 or a['g'].boundary.hausdorff_distance(b['g'].boundary) > tolerance:
             return None, 'competing_complete_candidates'
@@ -514,7 +563,7 @@ def _select_complete(group, records, tiles, width, height, tolerance):
 
 
 def reconcile(session, width, height, tiles, results, reinfer, audit=None,
-              boundary_tolerance=3., path_stats=None):
+              boundary_tolerance=3., path_stats=None, smaller_coverage=DEFAULT_BATCH_SMALLER_COVERAGE):
     records, diagnostics = _records(width, height, tiles, results, audit)
     conflicted_sources = {src for d in diagnostics if d['reason'] == 'conflicting_source_result'
                           for src in d['sources']}
@@ -587,7 +636,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
             continue
         if len(group) > 1 and not outer_sources:
             selected, reason = _select_complete(group, records, tiles, width, height,
-                                                boundary_tolerance)
+                                                boundary_tolerance, smaller_coverage)
             if selected:
                 winner, evidence = selected
                 path = ('complete_fragment' if any(e['kind'] == 'visible_fragment' for e in evidence)
@@ -596,25 +645,37 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
                 decision('duplicate_selection' if path == 'complete_fragment' else 'complete_fragment',
                          'skipped', 'other_selection_path_accepted', sources)
                 decision('polygon_union', 'skipped', 'complete_outline_selected', sources)
+                removed = [src for src in sources if src != winner['sources'][0]]
                 if path == 'complete_fragment':
                     diagnostics.append(dict(reason='complete_fragment_selection', sources=sources,
-                                            retained_source=winner['sources'][0], evidence=evidence))
-                elif path_stats is not None:
+                                            retained_source=winner['sources'][0], evidence=evidence,
+                                            replaced_sources=removed,
+                                            retained_near_internal_edge=winner['clipped'],
+                                            retained_tile_extent=list(winner['tile_box'].bounds),
+                                            smaller_coverage_threshold=smaller_coverage))
+                else:
                     diagnostics.append(dict(reason='duplicate_selection', sources=sources,
-                                            retained_source=winner['sources'][0], evidence=evidence))
+                                            retained_source=winner['sources'][0],
+                                            replaced_sources=removed, evidence=evidence,
+                                            retained_near_internal_edge=winner['clipped'],
+                                            retained_tile_extent=list(winner['tile_box'].bounds)))
                 decisions.append((group, {**winner, 'points': _canonical_ring(winner['g'])},
                                   sources, tids, 'complete_fragment_selection' if
                                   path == 'complete_fragment' else path, True))
                 continue
             for path in ('duplicate_selection', 'complete_fragment'):
                 decision(path, 'rejected', reason, sources)
-            # Keep the historical high-containment route only when the
-            # stronger completeness check did not find a competing roof.
-            if (reason == 'competing_complete_candidates' or any(
-                    r['g'].intersection(best['g']).area >= .05 * min(r['g'].area, best['g'].area)
-                    for r in records if all(r is not member for member in group))) or sum(
-                    not r['clipped'] for r in group) > 1:
-                confirmed = False
+            if path_stats is not None:
+                diagnostics.append(dict(reason='direct_selection_rejected', sources=sources,
+                                        detail=reason, smaller_coverage_threshold=smaller_coverage))
+            if reason in {'disjoint_containment_competitors', 'competing_complete_candidates'}:
+                decision('polygon_union', 'skipped', reason, sources)
+                diagnostics.append(dict(reason=reason, sources=sources))
+                decisions.append((group, best, sources, tids, method, False))
+                continue
+            # A failed direct match cannot fall through to overlap-only
+            # selection, which could silently consume a neighboring roof.
+            confirmed = False
         if repeated_tile:
             # Nested same-tile hypotheses are not independent corroboration.
             confirmed = False

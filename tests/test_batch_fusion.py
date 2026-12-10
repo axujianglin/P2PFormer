@@ -19,7 +19,7 @@ def test_complete_duplicate_quality_order_and_stable_ids():
     a,b=rect(50,20,70,50,score=.8),rect(10,20,30,50)
     first,diag=fuse({'a':[a],'b':[b]})
     second,_=fuse({'b':[b],'a':[a]})
-    assert first==second and not diag and len(first)==1
+    assert first==second and diag[0]['reason']=='duplicate_selection' and len(first)==1
     assert first[0]['score']==.9
     assert first[0]['tile_ids']==['a','b']
     assert first[0]['points'][0]==[50,20]
@@ -56,7 +56,7 @@ def test_three_tiles_transitive_and_order():
     tiles={t:tile(0,120) for t in ['a','b','c']}
     results={t:[rect(20,20,50,50)] for t in ['c','a','b']}
     out,d=fuse(results,tiles)
-    assert len(out)==1 and out[0]['tile_ids']==['a','b','c'] and not d
+    assert len(out)==1 and out[0]['tile_ids']==['a','b','c'] and d[0]['reason']=='duplicate_selection'
 
 def test_reinference_exception_keeps_originals():
     def fail(roi):

@@ -35,6 +35,36 @@ def test_batch_idempotent_upload_and_frozen_snapshot(settings):
         assert result==wait_result(c,'s') and result['received']==1
 
 
+def test_batch_final_replaces_low_iou_fragment(settings):
+    from service.predictor import PredictedPolygon
+
+    class Predictor:
+        def infer(self, image, threshold):
+            points = ([[8, 4], [24, 4], [24, 16], [8, 16]] if image.shape[1] == 30
+                      else [[0, 4], [4, 4], [4, 16], [0, 16]])
+            assert image.shape[1] in {30, 12}
+            return [PredictedPolygon(points, .9, .9)]
+
+    tiles = [dict(tile_id='full', x=0, y=0, width=30, height=20),
+             dict(tile_id='part', x=20, y=0, width=12, height=20)]
+    headers = {'X-API-Key': 'test-secret'}
+    with TestClient(create_app(settings, Predictor())) as c:
+        assert create(c, tiles=tiles).is_success
+        for tile in reversed(tiles):
+            response = c.put('/v1/auto/batches/s/tiles/' + tile['tile_id'], headers=headers,
+                             files={'image': ('tile.png', image_bytes('PNG', (tile['width'], 20)))})
+            assert response.is_success
+        result = wait_result(c, 's')
+        assert wait_result(c, 's') == result
+    polygon, = result['polygons']
+    assert result['status'] == 'succeeded' and result['collection_mode'] == 'replace_auto'
+    assert result['fusion_build'] == 'direct-containment-v1'
+    assert result['fusion_paths']['complete_fragment']['published'] == 1
+    assert polygon['points'] == [[8, 4], [24, 4], [24, 16], [8, 16]]
+    assert polygon['original_polygon_ids'] == ['full/building_0001', 'part/building_0001']
+    assert result['diagnostics'][0]['replaced_sources'] == ['part/building_0001']
+
+
 def test_batch_evidence_stays_out_of_http_and_records_roi_limit(settings, tmp_path):
     from dataclasses import replace
     from service.predictor import PredictedPolygon

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+DEFAULT_BATCH_SMALLER_COVERAGE = .93
 
 def _parse_bool(value: str, name: str) -> bool:
     normalized = value.strip().lower()
@@ -47,6 +48,7 @@ class ServiceSettings:
     batch_roi_max_pixels: int = 1024 * 1024
     batch_roi_max_calls: int = 256
     batch_boundary_tolerance_px: float = 3.
+    batch_smaller_coverage: float = DEFAULT_BATCH_SMALLER_COVERAGE
 
     @classmethod
     def from_env(cls) -> "ServiceSettings":
@@ -64,6 +66,9 @@ class ServiceSettings:
         tolerance = float(os.getenv("P2PFORMER_BATCH_BOUNDARY_TOLERANCE_PX", "3"))
         if not 0 < tolerance <= 4:
             raise ValueError("P2PFORMER_BATCH_BOUNDARY_TOLERANCE_PX must be in (0, 4]")
+        coverage = float(os.getenv("P2PFORMER_BATCH_SMALLER_COVERAGE", str(DEFAULT_BATCH_SMALLER_COVERAGE)))
+        if not .9 <= coverage <= 1:
+            raise ValueError("P2PFORMER_BATCH_SMALLER_COVERAGE must be in [0.9, 1]")
         return cls(
             api_key=os.getenv("P2PFORMER_API_KEY"),
             allow_empty_api_key=allow_empty,
@@ -79,6 +84,7 @@ class ServiceSettings:
             max_upload_bytes=max_upload_mb * 1024 * 1024,
             batch_diagnostics_dir=Path(diagnostic_dir).expanduser() if diagnostic_dir else None,
             batch_boundary_tolerance_px=tolerance,
+            batch_smaller_coverage=coverage,
             batch_diagnostics_bytes=_parse_positive_int(
                 os.getenv("P2PFORMER_BATCH_DIAGNOSTICS_MB", "16"),
                 "P2PFORMER_BATCH_DIAGNOSTICS_MB") * 1024 * 1024,

@@ -70,7 +70,7 @@ def test_real_subpixel_cases(label, expected):
             assert target[0]["original_polygon_ids"] == sources
         return
     survivor, = target
-    method = "complete_fragment_selection" if label == "holdout" else "cut_edge_quality_selection"
+    method = "complete_fragment_selection" if label in {"north", "holdout"} else "cut_edge_quality_selection"
     assert survivor["fusion_method"] == method
     assert survivor["original_polygon_ids"] == sources
     assert survivor["tile_ids"] == sorted(src.split("/")[0] for src in sources)

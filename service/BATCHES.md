@@ -172,13 +172,20 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 
 ### 跨片几何拼接
 
-`fusion_build="three-path-stitch-v1"` 标识三路决策版本。`fusion_paths` 给出
+`fusion_build="direct-containment-v1"` 标识直接包含选优版本。`fusion_paths` 给出
 各路候选、尝试、验证通过、最终发布和决定原因计数。JSONL 的 `fusion_path`
 事件关联组内来源及证据。完整重复按边界一致性、置信度和来源选优；
 完整加残片先比较完整轮廓裁入残片切片后的可见形状，通过后以
 `complete_fragment_selection` 发布原完整轮廓。该路径允许
 `P2PFORMER_BATCH_BOUNDARY_TOLERANCE_PX` 配置边界测量误差，默认 3 像素，范围 (0, 4]。
 误差只用于匹配，输出顶点不移动。切片范围从清单读取。
+
+`P2PFORMER_BATCH_SMALLER_COVERAGE` 默认 0.93，允许 [0.9, 1]。
+覆盖率取实际交集面积除以较小轮廓面积，之后仍检查来源和几何证据。
+有裁切证据时允许少量局部边界偏差，以公共边界支持做补充验证。
+缺少切边时，要求候选基本被包含（至少 98%），其外周至少 85% 与较完整轮廓外周
+在配置的像素容差内相符，且无无法解释的外伸或竞争。G48 的高覆盖率本身不足以确认。
+已确认的替换在 diagnostics 中保留双方覆盖率、IoU、面积、切边证据与被替代来源。
 
 跨片互补轮廓首先验证内部切边。重叠切片比较公共区域的轮廓及双向延续，
 相邻切片比较共边截线与边内一像素的局部轮廓。几何验证通过后以

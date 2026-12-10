@@ -131,3 +131,33 @@ def test_vertical_overlap_uses_manifest_and_tracks_union_path():
     assert Polygon(polygon['points']).equals(box(45, 20, 85, 78))
     assert stats['polygon_union']['published'] == 1
     assert diagnostics[-1]['evidence']['matches'][0]['shared_area'] == 480
+
+
+def test_high_confidence_same_tile_fragment_yields_to_shared_exterior():
+    tiles = {'a': tile(0, 150)}
+    full = rect(20, 20, 100, 80, 'full', .6)
+    full.points = [[20, 20], [50, 20], [50, 33], [80, 33], [80, 15],
+                   [130, 15], [130, 85], [80, 85], [80, 37], [50, 37],
+                   [50, 50], [20, 50]]
+    part = rect(20, 20, 50, 50, 'part', .99)
+    output, diagnostics = run(tiles, {'a': [part, full, part]},
+                              lambda roi: pytest.fail('Direct containment should bypass ROI'))
+    p, = output
+    assert Polygon(p['points']).equals(Polygon(full.points)) and p['score'] == .6
+    assert p['original_polygon_ids'] == ['a/full', 'a/part']
+    match, = diagnostics[0]['evidence']
+    assert match['iou'] < .25
+    assert match['smaller_coverage'] == 1
+    assert match['relation'] == 'shared_exterior_containment'
+
+
+def test_big_observation_cannot_consume_two_disjoint_roofs():
+    tiles = {name: tile(0, 150) for name in 'abc'}
+    big = rect(20, 20, 130, 50)
+    left, right = rect(20, 20, 40, 50), rect(110, 20, 130, 50)
+    output, diagnostics = run(tiles, {'a': [left], 'b': [big], 'c': [right]},
+                              lambda roi: pytest.fail('Ambiguous bridge must remain separate'))
+    assert diagnostics[0]['reason'] == 'disjoint_containment_competitors'
+    assert {tuple(p['original_polygon_ids']) for p in output} == {('a/p',), ('b/p',), ('c/p',)}
+    assert {Polygon(p['points']).wkt for p in output} == {
+        Polygon(q.points).wkt for q in (big, left, right)}

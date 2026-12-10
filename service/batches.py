@@ -148,7 +148,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             polygons, diagnostics = await run_in_threadpool(
                 reconcile, m.session_id, m.width, m.height,
                 {t.tile_id:t for t in m.tiles}, dict(s['results']), reinfer, s['audit'],
-                settings.batch_boundary_tolerance_px, fusion_paths)
+                settings.batch_boundary_tolerance_px, fusion_paths, settings.batch_smaller_coverage)
         except Exception:
             LOGGER.exception("Batch reconciliation failed for session %r", m.session_id)
             polygons, diagnostics = pending_snapshot(
@@ -159,7 +159,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         s['status'] = status if status != 'succeeded' else (
             'partial_failed' if s['failures'] or any(
                 d['reason'] not in {'cut_edge_quality_selection', 'polygon_union',
-                                    'complete_fragment_selection', 'duplicate_selection',
+                                    'complete_fragment_selection', 'duplicate_selection', 'direct_selection_rejected',
                                     'polygon_union_rejected'} for d in diagnostics
             ) or any(p['review_status'] == 'pending_review' for p in polygons) else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
