@@ -36,6 +36,7 @@ def settings(tmp_path):
     config.write_text("model = {}", encoding="utf-8")
     checkpoint.write_bytes(b"checkpoint-placeholder")
     return ServiceSettings(
+        batch_fusion_policy="evidence",
         api_key="test-secret",
         allow_empty_api_key=False,
         config_path=config,

@@ -1,6 +1,6 @@
 from types import SimpleNamespace as NS
 import pytest
-from service.fusion import reconcile
+from service.fusion import reconcile_evidence as reconcile
 
 
 def rect(x0,y0,x1,y1, ident='p', score=.9):

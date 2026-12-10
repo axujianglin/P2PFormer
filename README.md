@@ -55,6 +55,13 @@ PYTHONPATH=. bash tools/dist_train.sh p2pformer/configs/retrain/crowdai.py /path
 2. Run the test script or demo script.
 3. Run the [polygon_show.py](./tools/polygon_visualize/polygon_show.py) to obtain the visualization results.
 
+### SHORTER HTTP inference service
+
+An optional synchronous HTTP service compatible with the SHORTER SAMPoly
+protocol is documented in [service/README.md](./service/README.md). It reuses
+the existing single-image inference path and does not alter training or CLI
+inference.
+
 
 ```BibTeX
 @article{zhang2024p2pformer,

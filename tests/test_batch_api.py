@@ -58,7 +58,7 @@ def test_batch_final_replaces_low_iou_fragment(settings):
         assert wait_result(c, 's') == result
     polygon, = result['polygons']
     assert result['status'] == 'succeeded' and result['collection_mode'] == 'replace_auto'
-    assert result['fusion_build'] == 'direct-containment-v1'
+    assert result['fusion_build'] == 'overlap-components-v1'
     assert result['fusion_paths']['complete_fragment']['published'] == 1
     assert polygon['points'] == [[8, 4], [24, 4], [24, 16], [8, 16]]
     assert polygon['original_polygon_ids'] == ['full/building_0001', 'part/building_0001']
@@ -223,3 +223,20 @@ def test_cancel_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings):
         finally:
             release.set()
         assert wait_result(c, 'cancel-roi') == result
+
+
+def test_overlap_policy_is_used_by_batch_http(settings):
+    from dataclasses import replace
+    from service.predictor import PredictedPolygon
+    settings = replace(settings, batch_fusion_policy='overlap')
+    predictions=[PredictedPolygon([[4,4],[24,4],[24,16],[4,16]],.8,.8),
+                 PredictedPolygon([[4,4],[10,4],[10,16],[4,16]],.99,.99)]
+    with TestClient(create_app(settings,MockPredictor(predictions))) as c:
+        assert create(c).is_success
+        assert c.put('/v1/auto/batches/s/tiles/a',headers={'X-API-Key':'test-secret'},
+                     files={'image':('a.png',image_bytes('PNG'))}).is_success
+        result=wait_result(c,'s')
+        assert result['fusion_policy']=='overlap'
+        assert len(result['polygons'])==1
+        assert len(result['polygons'][0]['original_polygon_ids'])==2
+        assert result['polygons'][0]['score']==.8

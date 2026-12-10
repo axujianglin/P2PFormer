@@ -10,7 +10,7 @@ from shapely.validation import explain_validity
 
 from .config import DEFAULT_BATCH_SMALLER_COVERAGE
 
-FUSION_BUILD = "direct-containment-v1"
+FUSION_BUILD = "overlap-components-v1"
 
 def stable_id(session, sources):
     return 'building_' + hashlib.sha256(json.dumps([session, sorted(sources)], separators=(',', ':')).encode()).hexdigest()[:24]
@@ -562,7 +562,7 @@ def _select_complete(group, records, tiles, width, height, tolerance, min_covera
         -pair[0]['score'], pair[0]['sources'])), None
 
 
-def reconcile(session, width, height, tiles, results, reinfer, audit=None,
+def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=None,
               boundary_tolerance=3., path_stats=None, smaller_coverage=DEFAULT_BATCH_SMALLER_COVERAGE):
     records, diagnostics = _records(width, height, tiles, results, audit)
     conflicted_sources = {src for d in diagnostics if d['reason'] == 'conflicting_source_result'
@@ -878,3 +878,75 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
             counts = path_stats.setdefault(path, dict(candidates=0, attempted=0, accepted=0, reasons={}))
             counts['published'] = sum(p['fusion_method'] == method for p in output)
     return sorted(output, key=lambda p: p['id']), diagnostics
+
+
+def reconcile(session, width, height, tiles, results, reinfer, audit=None,
+              boundary_tolerance=3., path_stats=None, smaller_coverage=DEFAULT_BATCH_SMALLER_COVERAGE,
+              policy='overlap'):
+    if policy == 'evidence':
+        return reconcile_evidence(session, width, height, tiles, results, reinfer, audit,
+                                  boundary_tolerance, path_stats, smaller_coverage)
+    if policy != 'overlap':
+        raise ValueError('Unknown batch fusion policy')
+    records, diagnostics = _records(width, height, tiles, results, audit)
+    unseen = set(range(len(records)))
+    output = []
+    while unseen:
+        component = {min(unseen)}
+        unseen -= component
+        while True:
+            linked = {j for j in unseen if any(
+                records[i]['g'].intersection(records[j]['g']).area > 0
+                for i in component)}
+            if not linked:
+                break
+            component |= linked
+            unseen -= linked
+        group = [records[i] for i in sorted(component)]
+        sources = sorted(s for r in group for s in r['sources'])
+        tids = sorted({t for r in group for t in r['tile_ids']})
+        complete = [r for r in group if not r['clipped']]
+        selected = min(complete or group, key=lambda r: (
+            -r['g'].area, -r['score'], -r['score_cls'], r['sources']))
+        confirmed = True
+        method = 'duplicate_selection' if complete else 'polygon_union'
+        reason = None
+        if not complete:
+            geometry = unary_union([r['g'] for r in group])
+            if geometry.geom_type != 'Polygon' or not geometry.is_valid or geometry.interiors:
+                reason = 'union_not_representable_as_single_ring'
+                confirmed = False
+                method = 'overlap_group_pending'
+            else:
+                selected = dict(selected, g=geometry, points=_canonical_ring(geometry))
+                # A union can still be a fragment: do not label unresolved
+                # source cut edges as a recovered complete building.
+                if any(trace.intersection(geometry.boundary.buffer(.5)).length >= 2
+                       for r in group for trace, _, _, _ in
+                       _internal_cuts(r, tiles[r['tile_ids'][0]], width, height).values()):
+                    confirmed = False
+                    reason = 'union_retains_internal_cut'
+        if _has_outer_cut(selected['g'], width, height):
+            confirmed = False
+            reason = reason or 'original_image_boundary'
+        polygon = _polygon(session, selected, sources, tids, method, confirmed)
+        output.append(polygon)
+        evidence = dict(reason=reason or method, policy='overlap', sources=sources,
+                        retained_source=selected['sources'][0] if complete else None,
+                        replaced_sources=sorted(set(sources)-set(selected['sources'])) if complete else sources,
+                        candidate_count=len(group), unclipped_count=len(complete),
+                        selection_order='unclipped_then_area_then_confidence_then_source')
+        if len(group)>1 or not confirmed:
+            diagnostics.append(evidence)
+        if audit:
+            audit('overlap_component', **evidence, output_id=polygon['id'],
+                  points=polygon['points'])
+        if path_stats is not None:
+            stats=path_stats.setdefault(method, dict(candidates=0, attempted=0, accepted=0, published=0, reasons={}))
+            stats['candidates']+=1
+            stats['attempted']+=1
+            stats['accepted']+=int(confirmed)
+            stats['published']+=1
+            key=reason or method
+            stats['reasons'][key]=stats['reasons'].get(key,0)+1
+    return sorted(output,key=lambda p:p['id']), diagnostics

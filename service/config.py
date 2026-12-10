@@ -43,6 +43,7 @@ class ServiceSettings:
     protocol_version: str = "1.0"
     service_version: str = "1.0.0"
     max_concurrency: int = 1
+    batch_fusion_policy: str = "overlap"
     batch_diagnostics_dir: Optional[Path] = None
     batch_diagnostics_bytes: int = 16 * 1024 * 1024
     batch_roi_max_pixels: int = 1024 * 1024
@@ -69,7 +70,11 @@ class ServiceSettings:
         coverage = float(os.getenv("P2PFORMER_BATCH_SMALLER_COVERAGE", str(DEFAULT_BATCH_SMALLER_COVERAGE)))
         if not .9 <= coverage <= 1:
             raise ValueError("P2PFORMER_BATCH_SMALLER_COVERAGE must be in [0.9, 1]")
+        policy = os.getenv("P2PFORMER_BATCH_FUSION_POLICY", "overlap").strip()
+        if policy not in {"overlap", "evidence"}:
+            raise ValueError("P2PFORMER_BATCH_FUSION_POLICY must be overlap or evidence")
         return cls(
+            batch_fusion_policy=policy,
             api_key=os.getenv("P2PFORMER_API_KEY"),
             allow_empty_api_key=allow_empty,
             config_path=Path(config).expanduser() if config else None,

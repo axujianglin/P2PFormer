@@ -202,3 +202,31 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 `seam_match` 记录匹配及拒绝证据，`stitched_geometry` 记录并集外边界，
 `publication` 记录最终发布或回退。在 Linux 使用上面的 `rerun` 命令采集新批次，
 再对照原图检查接缝、来源退出情况和相邻建筑。
+
+## 当前默认策略：overlap-components-v1
+
+本节覆盖上文旧证据策略的默认行为。P2PFORMER_BATCH_FUSION_POLICY默认overlap。
+任何正面积交叠的有效原图多边形建立连通组；仅边线/点接触不归组。
+连通关系传递，同片与跨片一致处理。按此定义，预测误差导致的微小真实交叠也会归组。
+组内有未被内部切片边界风险带标记的轮廓，按面积、score、score_cls、来源字典序选一条；
+即优先选择无截边候选，然后在这些候选中选择面积较大者，不再受旧匹配阈值限制。
+组内全部有截边则直接取多边形并集。成功时组内全部原始来源由一条最终结果替换。
+并集仍有内部截边、接触原影像外边界时仍输出一条，但标记pending_review。
+无法用单外环表示的并集（例如有孔洞）仅输出一条待处理代表，并通过诊断和审计记录来源，
+不把它标记为成功并集；需要完整原始几何时开启批次审计。无效输入几何依旧记录拒绝原因。
+此模式不调用ROI重推；boundary_tolerance及smaller_coverage旧匹配阈值不参与分组。
+
+响应包含fusion_build="overlap-components-v1"、fusion_policy="overlap"，请在真实测试中核对。
+旧证据引擎保留为显式选择：P2PFORMER_BATCH_FUSION_POLICY=evidence。
+历史证据策略测试显式使用evidence，新默认策略由tests/test_overlap_policy.py及批次HTTP测试覆盖。
+
+Linux在原service.env加载后明确设置并重启：
+```bash
+export P2PFORMER_BATCH_FUSION_POLICY=overlap
+python -X faulthandler -m service
+```
+Windows验证：
+```powershell
+python -B -m pytest -q -p no:cacheprovider -o addopts='' tests/test_overlap_policy.py tests/test_batch_api.py tests/test_batch_fusion.py tests/test_service_api.py tests/test_service_startup.py
+```
+合并规则变化后的真实模型效果仍需Linux重新提交完整批次验证，不能复用旧冻结结果。
