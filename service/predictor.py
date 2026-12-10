@@ -4,11 +4,12 @@ import logging
 import math
 from dataclasses import dataclass
 from types import MethodType
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .config import ServiceSettings
+from .batch_diagnostics import point_evidence
 
 LOGGER = logging.getLogger("p2pformer.service.predictor")
 
@@ -18,6 +19,24 @@ class PredictedPolygon:
     points: List[List[float]]
     score: float
     score_cls: float
+    model_index: Optional[int] = None
+
+
+def _project_model_points(points, meta):
+    """Project observed model points for diagnosis without clipping."""
+    projected = np.asarray(points, dtype=float).reshape(-1, 2).copy()
+    h, w = meta["img_shape"][:2]
+    direction = meta.get("flip_direction", "horizontal") if meta.get("flip") else None
+    if direction in {"horizontal", "diagonal"}:
+        projected[:, 0] = w - projected[:, 0]
+    if direction in {"vertical", "diagonal"}:
+        projected[:, 1] = h - projected[:, 1]
+    scale = np.asarray(meta["scale_factor"], dtype=float).reshape(-1)
+    xy_scale = scale[:2] if scale.size >= 2 else scale
+    if not len(xy_scale) or not np.isfinite(xy_scale).all() or (xy_scale <= 0).any():
+        return []
+    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        return (projected / xy_scale).tolist()
 
 
 def restore_polygon_to_original(
@@ -28,6 +47,7 @@ def restore_polygon_to_original(
     bbox_xyxy: Sequence[float] = (),
     roi_expand_scale: float = 1.0,
     reject=None,
+    observe=None,
 ) -> List[List[float]]:
     """Undo MMDetection flip and resize for a polygon.
 
@@ -57,6 +77,8 @@ def restore_polygon_to_original(
     else:
         width_scale, height_scale = map(float, scale_factor[:2])
     if width_scale <= 0.0 or height_scale <= 0.0:
+        if reject:
+            reject("invalid_preprocessing_scale")
         raise ValueError("Invalid image scale factor produced by preprocessing")
 
     array[:, 0] /= width_scale
@@ -82,6 +104,8 @@ def restore_polygon_to_original(
         or (array[:, 1] < -tolerance_y).any()
         or (array[:, 1] > original_height + tolerance_y).any()
     ):
+        if observe:
+            observe(tolerance_xy=[tolerance_x, tolerance_y])
         if reject:
             reject("outside_restore_tolerance")
         return []
@@ -145,6 +169,11 @@ class P2PFormerPredictor:
                 item.detach().cpu().numpy().copy() for item in bboxes
             ]
             captured["image_metas"] = [dict(meta) for meta in image_metas]
+            if audit:
+                counts = [[len(items) for items in batch] for batch in (contours, bboxes, labels)]
+                if counts[0] != counts[1] or counts[1] != counts[2]:
+                    audit("output_index_layout", stage="model_output", reason="batch_or_label_count_mismatch",
+                          contour_counts=counts[0], bbox_counts=counts[1], label_counts=counts[2])
             # P2PFormer's public inference result rasterizes these vectors to
             # full-size masks. The HTTP protocol needs the vectors, so avoid
             # that lossy and memory-heavy conversion while preserving the
@@ -167,15 +196,20 @@ class P2PFormerPredictor:
             del self.model.convert_contour2mask
 
         if audit:
+            test_cfg = getattr(self.model.bbox_head, "test_cfg", None) or {}
             audit("detector_observation", stage="post_nms_before_request_threshold",
-                  count=len(captured["contours"][0]) if "contours" in captured else 0,
+                  count=len(captured["bboxes"][0]) if "bboxes" in captured else 0,
+                  reason="post_nms_output" if "bboxes" in captured and len(captured["bboxes"][0])
+                  else "zero_post_nms_detections",
+                  model_test_cfg={key: test_cfg.get(key) for key in
+                                  ("score_thr", "nms", "max_per_img", "nms_pre", "min_bbox_size")},
                   score_threshold=score_threshold, pre_nms_observable=False,
                   zero_output_interpretation="cannot_distinguish_nms_or_earlier_miss")
         if "contours" not in captured:
             # The model bypasses polygon construction when no boxes exist.
             LOGGER.info(
                 "Inference result summary: raw=0 accepted=0 "
-                "(the detector produced no boxes)"
+                "(zero post-NMS detections)"
             )
             return []
 
@@ -187,6 +221,10 @@ class P2PFormerPredictor:
             getattr(self.model.line_head, "expand_scale", 1.0)
         )
         if len(polygons) != len(bboxes):
+            if audit:
+                audit("output_alignment", stage="model_output", action="abort",
+                      reason="contour_bbox_count_mismatch", contour_count=len(polygons),
+                      bbox_count=len(bboxes))
             raise RuntimeError("P2PFormer returned misaligned polygons and boxes")
 
         predictions = []
@@ -195,18 +233,37 @@ class P2PFormerPredictor:
         invalid_polygon_count = 0
         finite_scores = []
         for index, (polygon, bbox) in enumerate(zip(polygons, bboxes)):
+            if len(bbox) < 5 and audit:
+                audit("output_alignment", stage="model_output", action="abort",
+                      reason="invalid_bbox_row", model_index=index, bbox_column_count=len(bbox))
             score = float(bbox[4])
-            def record(reason, polygon_id=None):
+            metrics = {}
+            def record(reason):
                 if audit:
-                    audit("model_contour", model_index=index, polygon_id=polygon_id,
+                    raw = point_evidence(polygon.reshape(-1, 2))
+                    contour_bbox = raw.pop("bbox_xyxy")
+                    try:
+                        local = point_evidence(_project_model_points(polygon, image_meta))
+                        det_bounds = point_evidence(_project_model_points(bbox[:4], image_meta))["bbox_xyxy"]
+                    except (TypeError, ValueError, KeyError):
+                        local = point_evidence([])
+                        det_bounds = None
+                    audit("model_contour", model_index=index,
+                          stage=("request_threshold" if reason in {"invalid_score", "below_threshold"}
+                                 else "coordinate_restore"),
+                          action={"restored": "retain", "invalid_preprocessing_scale": "abort"}.get(reason, "filter"),
                           reason=reason, coordinate_space="model_resized_image_pixel",
-                          points=[[float(v) if math.isfinite(v) else None for v in point]
-                                  for point in polygon.reshape(-1, 2)],
+                          **raw, model_contour_bbox_xyxy=contour_bbox,
                           bbox_xyxy=[float(v) if math.isfinite(v) else None for v in bbox[:4]],
+                          input_bbox_xyxy=local["bbox_xyxy"] or det_bounds,
+                          input_bbox_basis="projected_contour" if local["bbox_xyxy"] else
+                          ("projected_detection_box" if det_bounds else "unavailable"),
+                          input_detection_bbox_xyxy=det_bounds, input_points=local["points"],
                           score=score if math.isfinite(score) else None,
                           model_size=list(map(int, image_meta["img_shape"][:2][::-1])),
-                          input_size=[width, height],
-                          scale_factor=np.asarray(image_meta["scale_factor"]).reshape(-1).tolist(),
+                          input_size=[width, height], **metrics,
+                          scale_factor=[float(v) if math.isfinite(v) else None
+                                        for v in np.asarray(image_meta["scale_factor"]).reshape(-1)],
                           flip=bool(image_meta.get("flip", False)),
                           flip_direction=image_meta.get("flip_direction"))
             if not math.isfinite(score) or not 0.0 <= score <= 1.0:
@@ -226,16 +283,17 @@ class P2PFormerPredictor:
                 bbox_xyxy=bbox[:4],
                 roi_expand_scale=roi_expand_scale,
                 reject=record if audit else None,
+                observe=metrics.update if audit else None,
             )
             if len(points) < 3:
                 invalid_polygon_count += 1
                 continue
             predictions.append(
                 PredictedPolygon(
-                    points=points, score=score, score_cls=score
+                    points=points, score=score, score_cls=score, model_index=index
                 )
             )
-            record("restored", f"building_{len(predictions):04d}")
+            record("restored")
         image_height, image_width = image_meta["img_shape"][:2]
         scale_factor = np.asarray(
             image_meta["scale_factor"], dtype=np.float64

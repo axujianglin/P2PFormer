@@ -84,19 +84,25 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             def infer():
                 audit = s['audit']
                 kwargs = {}
-                if audit:
-                    audit("inference_input", **context, input_size=[image.shape[1], image.shape[0]],
-                          score_threshold=s['m'].score_threshold)
-                if audit and isinstance(state.predictor, P2PFormerPredictor):
-                    kwargs['audit'] = lambda event, **fields: audit(event, **context, **fields)
+                def trace(event, **fields):
+                    if fields.get('input_bbox_xyxy'):
+                        x, y = context.get('tile_extent', context.get('roi'))[:2]
+                        fields['original_bbox_xyxy'] = [v + offset for v, offset in
+                            zip(fields['input_bbox_xyxy'], (x, y, x, y))]
+                    if context.get('tile_id') and fields.get('polygon_id'):
+                        fields['source'] = context['tile_id'] + '/' + fields['polygon_id']
+                    audit(event, **{**context, 'score_threshold': s['m'].score_threshold, **fields})
+
+                trace("inference_input", stage="roi_inference" if 'roi' in context else "tile_inference",
+                      input_size=[image.shape[1], image.shape[0]],
+                      model_adapter_observable=isinstance(state.predictor, P2PFormerPredictor))
+                if isinstance(state.predictor, P2PFormerPredictor):
+                    kwargs['audit'] = trace
                 raw = state.predictor.infer(
                     np.ascontiguousarray(image), s['m'].score_threshold, **kwargs)
-                polygons = build(raw, image.shape[1], image.shape[0], settings.model_name)
-                if audit:
-                    audit("inference_output", **context, polygon_count=len(polygons))
-                    for p in polygons:
-                        audit("input_polygon", **context, polygon_id=p.id, points=p.points,
-                              score=p.score, score_cls=p.score_cls, coordinate_space="input_image_pixel")
+                polygons = build(raw, image.shape[1], image.shape[0], settings.model_name, audit=trace)
+                trace("inference_output", polygon_count=len(polygons),
+                      reason="zero_adapter_contours" if not polygons else "adapter_contours")
                 return polygons
             return await run_in_threadpool(infer)
         finally:
@@ -119,6 +125,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         s['finishing'] = True
         s['status'] = 'finalizing'
         m = s['m']
+        roi_rounds = {}
         # Reconciliation runs in a worker; route all reinference through the same GPU gate.
         loop = asyncio.get_running_loop()
         async def crop(roi, sources):
@@ -131,8 +138,11 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             if s['roi_calls'] >= settings.batch_roi_max_calls:
                 return [], 'roi_call_limit'
             s['roi_calls'] += 1
+            key = tuple(sources or ())
+            roi_rounds[key] = roi_rounds.get(key, 0) + 1
             job = background(predict(s, s['original'][y0:y1, x0:x1].copy(),
-                                     time.monotonic() + 60, dict(roi=list(roi), sources=sources)))
+                                     time.monotonic() + 60, dict(roi=list(roi), sources=sources,
+                                                                roi_round=roi_rounds[key])))
             try:
                 return await wait_prediction(s, job, 60), None
             except TimeoutError:
@@ -177,13 +187,35 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                              pending_review_count=sum(p['review_status'] == 'pending_review' for p in polygons))
         s['snapshot']['final'] = True
         if s['audit']:
+            decisions = {source: d for d in diagnostics for source in d.get('sources', [])
+                         if d.get('attempts') or d.get('reason') in {
+                             'original_image_boundary', 'original_image_boundary_evidence',
+                             'roi_restored_visible_extent', 'union_not_representable_as_single_ring',
+                             'conflicting_reinference'}}
             for polygon in polygons:
+                method = polygon['fusion_method']
+                sources = polygon['original_polygon_ids']
+                confirmed = polygon['review_status'] == 'confirmed'
+                x, y, w, h = polygon['bbox_xywh']
+                decision = next((decisions[src] for src in sources if src in decisions), {})
+                replaced = s['audit'].replacements.get(polygon['id'], [])
                 s['audit']("publication", polygon_id=polygon['id'],
-                           sources=polygon['original_polygon_ids'],
-                           fusion_method=polygon['fusion_method'],
+                           stage="publication", sources=sources, replaced_sources=replaced,
+                           action=("pending_review" if not confirmed else ("replace" if replaced else "retain")),
+                           reason=decision.get('reason', method), fusion_method=method,
+                           points=polygon['points'], original_bbox_xyxy=[x,y,x+w,y+h],
+                           score=polygon['score'], score_cls=polygon['score_cls'],
+                           coordinate_space="original_image_pixel",
                            review_status=polygon['review_status'])
+            audit_summary = s['audit'].summary()
+            audit_summary.update(final_contours=len(polygons),
+                                 pending_review=s['snapshot']['pending_review_count'],
+                                 roi_model_calls=s['roi_calls'],
+                                 roi_published=sum(p['fusion_method'] == 'original_roi_reinference'
+                                                   for p in polygons))
             s['audit']("batch_final", status=s['status'], polygon_count=len(polygons),
-                       fusion_build=FUSION_BUILD, fusion_paths=fusion_paths)
+                       fusion_build=FUSION_BUILD, fusion_paths=fusion_paths, audit_summary=audit_summary)
+            LOGGER.info("Batch contour audit session=%s summary=%s", m.session_id, audit_summary)
             s['audit'].finish()
         LOGGER.info(
             'Batch finalized session=%r fusion_version=2 status=%s tiles=%d/%d '
@@ -200,13 +232,19 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                 for t in s['m'].tiles:
                     if t.tile_id not in s['results'] and t.tile_id not in s['failures']:
                         s['failures'][t.tile_id] = 'cancelled' if status == 'cancelled' else 'missing_or_unfinished_tile'
+                        s['audit']("tile_failure", stage="tile_inference", tile_id=t.tile_id,
+                                   action="abort", reason=s['failures'][t.tile_id],
+                                   tile_extent=[t.x, t.y, t.x+t.width, t.y+t.height])
                 await finish(s, status)
                 return
             pending = sorted(set(s['images']) - set(s['results']) - set(s['failures']))
             if pending:
                 tid = pending[0]
+                tile = s['tiles'][tid]
                 try:
-                    job = background(predict(s, s['images'].pop(tid), s['deadline'], dict(tile_id=tid)))
+                    job = background(predict(s, s['images'].pop(tid), s['deadline'],
+                                             dict(tile_id=tid, tile_extent=[tile.x, tile.y,
+                                                  tile.x+tile.width, tile.y+tile.height])))
                     s['results'][tid] = await wait_prediction(s, job, s['m'].timeout_seconds)
                 except TimeoutError:
                     s['failures'][tid] = interrupted(s) or 'inference_timeout'
@@ -214,6 +252,9 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                     LOGGER.exception("Batch tile inference failed for session %r tile %r",
                                      s['m'].session_id, tid)
                     s['failures'][tid] = 'inference_failed'
+                if tid in s['failures']:
+                    s['audit']("tile_failure", stage="tile_inference", tile_id=tid,
+                               action="abort", reason=s['failures'][tid])
             elif len(s['results']) + len(s['failures']) == s['m'].tile_count:
                 await finish(s, 'succeeded')
                 return
@@ -256,16 +297,15 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             return view(s)
         if len(sessions) >= 32:
             raise Error(503, 'session_capacity', 'Session capacity reached; restart after exporting results')
-        audit = None
-        if settings.batch_diagnostics_dir:
-            try:
-                audit = BatchDiagnostics(settings.batch_diagnostics_dir, m.session_id,
-                                         settings.batch_diagnostics_bytes)
-                audit("batch_manifest", manifest=payload)
-            except OSError:
-                LOGGER.warning("Could not initialize batch diagnostic recording")
+        try:
+            audit = BatchDiagnostics(settings.batch_diagnostics_dir, m.session_id,
+                                     settings.batch_diagnostics_bytes)
+        except OSError:
+            LOGGER.warning("Could not initialize batch diagnostic recording session=%s", m.session_id)
+            audit = BatchDiagnostics(None, m.session_id, settings.batch_diagnostics_bytes)
+        audit("batch_manifest", manifest=payload, diagnostics_version=2)
         s = dict(m=m, fingerprint=fingerprint, original=pixels, images={}, hashes={}, results={}, failures={},
-                 audit=audit, roi_calls=0,
+                 audit=audit, roi_calls=0, tiles={t.tile_id:t for t in m.tiles},
                  status='running', snapshot=None, finishing=False, stop=None,
                  deadline=time.monotonic()+m.timeout_seconds)
         sessions[m.session_id] = s

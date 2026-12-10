@@ -103,6 +103,42 @@ def test_batch_evidence_stays_out_of_http_and_records_roi_limit(settings, tmp_pa
     assert "test-secret" not in evidence.read_text()
 
 
+def test_batch_audit_file_toggle_preserves_snapshot_and_model_calls(settings, tmp_path):
+    from service.predictor import PredictedPolygon
+
+    class Predictor:
+        calls = 0
+
+        def infer(self, pixels, threshold):
+            self.calls += 1
+            return [
+                PredictedPolygon([[6, 4], [20, 4], [20, 16], [6, 16]], .9, .9),
+                PredictedPolygon([[7, 5], [19, 5], [19, 15], [7, 15]], .8, .8),
+                PredictedPolygon([[23, 4], [30, 12], [23, 12], [30, 4]], .7, .7),
+            ]
+
+    auth = {'X-API-Key': 'test-secret'}
+    snapshots = []
+    for directory in (None, tmp_path):
+        predictor = Predictor()
+        config = replace(settings, batch_fusion_policy='overlap', batch_diagnostics_dir=directory)
+        with TestClient(create_app(config, predictor)) as client:
+            assert create(client).is_success
+            assert client.put('/v1/auto/batches/s/tiles/a', headers=auth,
+                              files={'image': ('tile.png', image_bytes('PNG'))}).is_success
+            snapshots.append(wait_result(client, 's'))
+        assert predictor.calls == 1
+    assert snapshots[0] == snapshots[1]
+    path, = tmp_path.glob('s-*.jsonl')
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    publication = next(e for e in events if e['event'] == 'publication')
+    assert publication['replaced_sources'] == ['a/building_0002']
+    summary = events[-1]['audit_summary']
+    assert summary['counts']['observed_predictions'] is None
+    assert summary['counts']['tile_contours'] == 3 and summary['counts']['geometry_invalid'] == 1
+    assert summary['replaced_source_count'] == 1 and summary['final_contours'] == 1
+
+
 def test_missing_tiles_timeout(settings):
     with TestClient(create_app(settings,MockPredictor())) as c:
         assert create(c,timeout=1).status_code==200

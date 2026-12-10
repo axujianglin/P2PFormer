@@ -152,19 +152,31 @@ def _decode_image(data: bytes, filename: str) -> np.ndarray:
 
 
 def _build_polygons(
-    predictions: Any, width: int, height: int, model_name: str
+    predictions: Any, width: int, height: int, model_name: str, *, audit=None
 ) -> Any:
     response = []
     tolerance = 1e-6
     for index, prediction in enumerate(predictions, start=1):
+        def rejected(reason, points=()):
+            if audit:
+                from .batch_diagnostics import point_evidence
+                evidence = point_evidence(points)
+                audit("response_geometry", stage="response_adapter", action="abort",
+                      reason=reason, model_index=getattr(prediction, "model_index", None),
+                      predictor_result_index=index-1, coordinate_space="input_image_pixel",
+                      input_bbox_xyxy=evidence["bbox_xyxy"], **evidence)
+
         if not isinstance(prediction, PredictedPolygon):
+            rejected("unsupported_result")
             raise RuntimeError("Predictor returned an unsupported result")
         score = float(prediction.score)
         score_cls = float(prediction.score_cls)
         if not 0.0 <= score <= 1.0 or not 0.0 <= score_cls <= 1.0:
+            rejected("invalid_score")
             raise RuntimeError("Predictor returned an invalid confidence score")
         points = [[float(x), float(y)] for x, y in prediction.points]
         if len(points) < 3 or len({tuple(point) for point in points}) < 3:
+            rejected("fewer_than_three_distinct_points", points)
             raise RuntimeError("Predictor returned an invalid polygon")
         if any(
             not np.isfinite(point).all()
@@ -174,6 +186,8 @@ def _build_polygons(
             or point[1] > height + tolerance
             for point in map(np.asarray, points)
         ):
+            rejected("non_finite_points" if not np.isfinite(points).all() else "outside_adapter_tolerance",
+                     points)
             raise RuntimeError("Predictor returned an out-of-bounds polygon")
         for point in points:
             point[0] = min(float(width), max(0.0, point[0]))
@@ -192,6 +206,11 @@ def _build_polygons(
                 metadata={"model": model_name},
             )
         )
+        if audit:
+            audit("input_polygon", stage="response_adapter", action="retain", reason="assigned_polygon_id",
+                  polygon_id=response[-1].id, model_index=prediction.model_index,
+                  predictor_result_index=index-1, points=points, score=score, score_cls=score_cls,
+                  coordinate_space="input_image_pixel", input_bbox_xyxy=[min(xs), min(ys), max(xs), max(ys)])
     return response
 
 
@@ -428,6 +447,7 @@ app = create_app()
 def main() -> None:
     import uvicorn
 
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = app.state.service_settings
     uvicorn.run(app, host=settings.host, port=settings.port)
 

@@ -125,6 +125,28 @@ roi_boundary_truncation、overlaps_external_detection 等会指出失败证据�
 请使用仅运维可访问的目录并按磁盘容量安排归档。正常 HTTP 响应保留摘要及来源，
 详细坐标由本机文件提供。文件记录不含 API Key、权重路径或服务器异常栈。
 
+终端始终输出批次过滤及待复核摘要。启用 JSONL 后，创建批次时终端显示该批文件路径。
+文件名形如 `<session_id>-<随机后缀>.jsonl`。达到容量上限后，终端打印
+`Batch evidence truncated`，文件末尾写入 `capacity_reached`，终端计数仍继续。
+`batch_final.audit_summary` 和终端 `Batch contour audit` 分阶段计数。NMS 后预测、
+切片和 ROI 输出轮廓、融合前来源、候选组和最终轮廓单位不同，不能相加或作为建筑数量。
+ROI 验证通过的次数与最终发布的 ROI 轮廓数分别记录。被正常替换的来源单独计数。
+
+`model_contour.model_index` 是本次推理内从 0 开始的观测序号，`input_polygon` 记录
+实际分配的轮廓 ID。低分或坐标恢复被拒时没有轮廓 ID。原图 bbox 供检索，
+其中模型阶段的 bbox 来自未裁剪的诊断坐标投影。原图坐标无法恢复或完全没有观察到
+候选时，不能凭点或框定位。检测头实际生效的 NMS 配置写入 `detector_observation`。
+
+按来源、最终 ID 或原图像素位置检索同一批次。坐标检索使用 bbox 相交作为候选条件。
+未开审计、缺少记录和容量截断会显式提示。
+
+```bash
+python -m tools.query_batch_diagnostics "$P2PFORMER_BATCH_DIAGNOSTICS_DIR" --session "$SID" --source r00000_c00000/building_0001
+python -m tools.query_batch_diagnostics "$P2PFORMER_BATCH_DIAGNOSTICS_DIR" --session "$SID" --final-id "$FINAL_ID"
+python -m tools.query_batch_diagnostics "$P2PFORMER_BATCH_DIAGNOSTICS_DIR" --session "$SID" \
+  --bbox 340 950 440 1040 --image /data/WHU_Large.tif --overlay /tmp/roof.png --output /tmp/roof.json
+```
+
 - `model_contour` 是模型返回的缩放后坐标，包括低分、坐标还原失败和已还原记录。
   已还原记录含单次推理内的轮廓 ID，可以与 tile_id 或 ROI 上的同名 ID 关联。
 - `input_polygon` 使用切片或 ROI 局部像素坐标。`tile_geometry` 和 `roi_prediction`

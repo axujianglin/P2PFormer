@@ -10,6 +10,7 @@ from shapely.ops import linemerge, unary_union
 from shapely.validation import explain_validity
 
 from .config import DEFAULT_BATCH_SMALLER_COVERAGE
+from .batch_diagnostics import point_evidence
 
 FUSION_BUILD = "overlap-roi-recovery-v1"
 
@@ -51,22 +52,42 @@ def _records(width, height, tiles, results, audit=None):
         seen = {}
         for p in sorted(results[tid], key=lambda p: (p.id, p.points, p.score, p.score_cls)):
             signature = (p.points, p.score, p.score_cls)
+            source = tid + '/' + p.id
             if p.id in seen:
+                if audit:
+                    evidence = point_evidence([[x+t.x, y+t.y] for x, y in p.points])
+                    audit("source_duplicate", stage="prefusion", tile_id=tid, polygon_id=p.id,
+                          source=source, action="filter",
+                          reason="conflicting_source_result" if seen[p.id] != signature else "duplicate_source_result",
+                          original_bbox_xyxy=evidence["bbox_xyxy"], **evidence,
+                          coordinate_space="original_image_pixel")
                 if seen[p.id] != signature:
                     diagnostics.append(dict(reason='conflicting_source_result',
                                             sources=[tid + '/' + p.id]))
                 continue
             seen[p.id] = signature
             points = [[x + t.x, y + t.y] for x, y in p.points]
-            source = tid + '/' + p.id
             original_points = points
             points, g, normalization = _validated_geometry(points)
             if audit:
-                audit("tile_geometry", source=source, points=original_points,
+                evidence = point_evidence(original_points)
+                area = g.area
+                validity = explain_validity(g)
+                valid = g.is_valid and area > 0
+                audit("tile_geometry", source=source, tile_id=tid, polygon_id=p.id,
+                      stage="prefusion", action="retain" if valid else "filter",
+                      geometry_valid=valid, validity=validity,
+                      raw_validity=explain_validity(Polygon(original_points)) if normalization else validity,
+                      area=area if math.isfinite(area) else None, zero_area=area == 0,
+                      raw_area=Polygon(original_points).area if normalization else
+                      (area if math.isfinite(area) else None),
+                      normalized_point_count=len(points), original_bbox_xyxy=evidence["bbox_xyxy"],
+                      input_bbox_xyxy=point_evidence(p.points)["bbox_xyxy"], **evidence,
                       score=p.score, score_cls=p.score_cls,
                       coordinate_space="original_image_pixel",
                       tile_extent=[t.x, t.y, t.x+t.width, t.y+t.height],
-                      reason="redundant_vertices" if normalization else explain_validity(g),
+                      reason="redundant_vertices" if normalization else
+                      ("valid_geometry" if valid else "invalid_geometry"),
                       normalization=normalization)
             if not g.is_valid or g.area <= 0:
                 diagnostics.append({'reason': 'invalid_geometry', 'sources': [source]})
@@ -765,6 +786,10 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
                         reason = 'unsupported_area_growth'
                     if audit:
                         audit("roi_prediction", sources=sources, roi=list(roi), polygon_id=getattr(p, 'id', None),
+                              roi_round=len(attempts)+1, stage="roi_validation",
+                              action="filter" if reason else "retain", original_bbox_xyxy=list(g.bounds),
+                              fragment_coverage=[g.intersection(r['g']).area/r['g'].area for r in group]
+                              if g.is_valid and g.area > 0 else [],
                               points=raw_points, coordinate_space="original_image_pixel",
                               score=p.score, score_cls=p.score_cls, reason=reason,
                               geometry_validity=explain_validity(g), normalization=normalization)
@@ -819,7 +844,10 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
                                                     sources=sources, minimum_pairwise_iou=iou,
                                                     retained_source=representative['sources'][0]))
             if audit:
-                audit("roi_attempts", sources=sources, attempts=attempts)
+                observed_attempts = attempts + ([dict(roi=list(roi), reason="validated_roi")]
+                                                if method == "original_roi_reinference" else [])
+                audit("roi_attempts", stage="roi_attempt", sources=sources, attempts=[
+                    dict(a, round=i) for i, a in enumerate(observed_attempts, 1)])
             decision('original_roi_reinference',
                      'accepted' if method == 'original_roi_reinference' else 'rejected',
                      'validated_roi' if method == 'original_roi_reinference' else attempts[-1]['reason'],
@@ -853,6 +881,8 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
         diagnostics.append(diagnostic)
     output = []
     for i, (group, best, sources, tids, method, confirmed) in enumerate(decisions):
+        if audit:
+            audit("candidate_group", stage="fusion", sources=sources, reason=method)
         if confirmed and i not in conflicting:
             # Groups partition the raw records. Commit one representative
             # with every source; none of its fragments enter the snapshot.
@@ -866,9 +896,16 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
                 diagnostics.append(dict(reason='roi_restored_visible_extent', sources=sources,
                                         completeness='original_image_boundary'))
             output.append(_polygon(session, best, sources, tids, method, not boundary_cut))
+            if audit:
+                audit("selection", stage="fusion", output_id=output[-1]["id"], sources=sources,
+                      replaced_sources=(sorted(set(sources) - set(best.get("sources", [])))
+                                        if len(sources) > 1 or method == "original_roi_reinference" else []))
         elif i in review_representatives:
             representative, review_method = review_representatives[i]
             output.append(_polygon(session, representative, sources, tids, review_method, False))
+            if audit:
+                audit("selection", stage="fusion", output_id=output[-1]["id"], sources=sources,
+                      replaced_sources=sorted(set(sources) - set(representative["sources"])))
         else:
             output.extend(_pending(session, group))
     if path_stats is not None:
@@ -975,8 +1012,10 @@ def _recover_overlap(item, width, height, reinfer, audit, tolerance):
                            fragment_coverage=coverage, score=p.score, score_cls=p.score_cls)
             attempt['candidates'].append(metrics)
             if audit:
-                audit('roi_prediction', sources=sources, roi=list(roi), points=points,
-                      coordinate_space='original_image_pixel', normalization=repair, **metrics)
+                audit('roi_prediction', sources=sources, roi=list(roi), roi_round=attempt['round'],
+                      stage='roi_validation', action='filter' if reason else 'retain',
+                      original_bbox_xyxy=list(geometry.bounds), validity=explain_validity(geometry),
+                      points=points, coordinate_space='original_image_pixel', normalization=repair, **metrics)
             if reason is None:
                 viable.append(dict(g=geometry, points=_canonical_ring(geometry),
                                    score=p.score, score_cls=p.score_cls))
@@ -1047,6 +1086,8 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
     # an earlier proposal consume a later component before checking conflicts.
     proposals = {}
     for i, item in enumerate(components):
+        if audit:
+            audit("candidate_group", stage="fusion", sources=item["sources"], reason=item["method"])
         if item['cuts']:
             recovered, attempts = _recover_overlap(item, width, height, reinfer, audit,
                                                    boundary_tolerance)
@@ -1082,7 +1123,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
     output = []
     for i, item in enumerate(components):
         if audit and 'attempts' in item:
-            audit('roi_attempts', sources=item['sources'], attempts=item['attempts'])
+            audit('roi_attempts', stage='roi_attempt', sources=item['sources'], attempts=item['attempts'])
         if i in absorbed:
             continue
         selected, sources, tids = item['selected'], item['sources'], item['tids']
@@ -1117,8 +1158,10 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
         if len(sources)>1 or not confirmed or 'attempts' in item:
             diagnostics.append(evidence)
         if audit:
-            audit('overlap_component', **evidence, output_id=polygon['id'],
-                  points=polygon['points'])
+            audit('overlap_component', **{**evidence, 'replaced_sources':
+                  evidence['replaced_sources'] if len(sources)>1 or method=='original_roi_reinference' else []},
+                  stage='fusion', action='absorb' if i in proposals and claims[i] and i not in blocked else None,
+                  output_id=polygon['id'], points=polygon['points'])
         if path_stats is not None:
             stats=path_stats.setdefault(method, dict(candidates=0, attempted=0, accepted=0, published=0, reasons={}))
             stats['candidates']+=1
