@@ -69,9 +69,28 @@ metadata is intentionally ignored by this protocol.
 
 批次最终融合协议见 [BATCHES.md](BATCHES.md)。原有同步接口行为保持兼容。
 
-Recommended launcher: `python -m service`. It initializes the configured CUDA device
-before importing the HTTP application and native geometry/model dependencies. This
-preserves the startup order verified on Linux where late CUDA initialization crashed.
-`python -m service.app` and direct ASGI imports remain available, but bypass this
-early initialization. Use one process, without reload or multiple workers.
-Startup success must be followed by a real inference request to validate model operators.
+## 服务运行日志
+
+激活现有模型环境、加载服务配置后，在 Linux 仓库根目录启动：
+
+```bash
+cd /home/xubo/PycharmProjects/P2PFormer
+conda activate p2pformer
+python -m service
+```
+
+启动器从代码位置定位仓库根目录，将服务进程的 stdout 和 stderr 同时写入终端和
+`service-runtime.log`。Linux 上的文件为
+`/home/xubo/PycharmProjects/P2PFormer/service-runtime.log`，Windows 上也写入对应仓库根目录。
+每次成功取得日志锁后覆盖旧文件。测试后用 Ctrl+C 停止服务，再保存或上传日志。
+同一日志路径仅支持一个服务实例和一个 Uvicorn worker。重复启动会报错。
+`service-runtime.log.lock` 是持久存在的锁文件，正常退出后系统释放锁。
+
+服务子进程先初始化 CUDA，再导入 HTTP 应用和原生几何及模型依赖。
+`python -m service.app` 和直接 ASGI 导入仍可用，会绕过统一运行日志和 CUDA 预初始化。
+详细批次 JSONL 继续由 `P2PFORMER_BATCH_DIAGNOSTICS_DIR` 和容量配置控制。
+
+子进程启动时启用 Python faulthandler。转发器收到输出后立即刷新文件。
+操作系统系统日志、绕开 stdout/stderr 的输出（如 Windows 调试器输出），以及崩溃前
+尚在第三方缓冲区内的数据不在捕获范围内。强制杀死进程、断电时无法保证日志完整。
+启动成功后仍需真实推理验证模型算子。

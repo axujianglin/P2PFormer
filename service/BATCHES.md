@@ -254,7 +254,7 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 Linux在原service.env加载后明确设置并重启：
 ```bash
 export P2PFORMER_BATCH_FUSION_POLICY=overlap
-python -X faulthandler -m service
+python -m service
 ```
 Windows验证：
 ```powershell

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import sys
 import threading
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -449,9 +450,11 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = app.state.service_settings
-    uvicorn.run(app, host=settings.host, port=settings.port)
+    uvicorn.run(app, host=settings.host, port=settings.port, workers=1)
 
 
 if __name__ == "__main__":
+    print("Runtime log and early CUDA initialization are available via python -m service.",
+          file=sys.stderr, flush=True)
     main()
 
