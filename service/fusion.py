@@ -82,6 +82,7 @@ def _records(width, height, tiles, results, audit=None):
                       raw_area=Polygon(original_points).area if normalization else
                       (area if math.isfinite(area) else None),
                       normalized_point_count=len(points), original_bbox_xyxy=evidence["bbox_xyxy"],
+                      normalized_points=points if normalization else None,
                       input_bbox_xyxy=point_evidence(p.points)["bbox_xyxy"], **evidence,
                       score=p.score, score_cls=p.score_cls,
                       coordinate_space="original_image_pixel",
@@ -790,6 +791,7 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
                               action="filter" if reason else "retain", original_bbox_xyxy=list(g.bounds),
                               fragment_coverage=[g.intersection(r['g']).area/r['g'].area for r in group]
                               if g.is_valid and g.area > 0 else [],
+                              normalized_points=pts if normalization else None,
                               points=raw_points, coordinate_space="original_image_pixel",
                               score=p.score, score_cls=p.score_cls, reason=reason,
                               geometry_validity=explain_validity(g), normalization=normalization)
@@ -989,7 +991,7 @@ def _recover_overlap(item, width, height, reinfer, audit, tolerance):
         viable = []
         for p in predictions:
             points = [[x+roi[0], y+roi[1]] for x, y in p.points]
-            _, geometry, repair = _validated_geometry(points)
+            normalized, geometry, repair = _validated_geometry(points)
             reason = None
             coverage = []
             if not geometry.is_valid or geometry.area <= 0:
@@ -1015,6 +1017,7 @@ def _recover_overlap(item, width, height, reinfer, audit, tolerance):
                 audit('roi_prediction', sources=sources, roi=list(roi), roi_round=attempt['round'],
                       stage='roi_validation', action='filter' if reason else 'retain',
                       original_bbox_xyxy=list(geometry.bounds), validity=explain_validity(geometry),
+                      normalized_points=normalized if repair else None,
                       points=points, coordinate_space='original_image_pixel', normalization=repair, **metrics)
             if reason is None:
                 viable.append(dict(g=geometry, points=_canonical_ring(geometry),

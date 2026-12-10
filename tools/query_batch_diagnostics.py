@@ -66,7 +66,9 @@ def draw_overlay(image_path, events, area, output):
             pts = e.get("points", [])
         else:
             continue
-        if not pts or any(None in p for p in pts):
+        if not pts or any(not isinstance(p, (list, tuple)) or len(p) != 2 or
+                          not all(isinstance(v, (int, float)) and math.isfinite(v) for v in p)
+                          for p in pts):
             continue
         if kind in {"model_contour", "input_polygon", "response_geometry"}:
             x, y = (e.get("tile_extent") or e.get("roi") or (0, 0))[:2]
@@ -135,7 +137,7 @@ def main():
         gaps.append("audit_truncated")
     if "batch_final" not in kinds:
         gaps.append("final_audit_missing")
-    if not any(e.get("diagnostics_version") == 2 for e in events):
+    if not any(e.get("diagnostics_version", 0) >= 2 for e in events):
         gaps.append("historic_audit_schema_may_lack_coordinates_and_index_mapping")
     if "unserializable_evidence" in kinds:
         gaps.append("some_events_not_serialized")

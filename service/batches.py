@@ -3,6 +3,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import platform
+import sys
 import time
 from typing import List
 
@@ -93,8 +95,12 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                         fields['source'] = context['tile_id'] + '/' + fields['polygon_id']
                     audit(event, **{**context, 'score_threshold': s['m'].score_threshold, **fields})
 
+                trace.capture_stages = bool(audit.path and not audit.file_stopped)
                 trace("inference_input", stage="roi_inference" if 'roi' in context else "tile_inference",
                       input_size=[image.shape[1], image.shape[0]],
+                      input_pixel_sha256=(hashlib.sha256(np.ascontiguousarray(image).tobytes()).hexdigest()
+                                          if audit.path else None),
+                      input_pixel_layout="uint8_bgr_hwc",
                       model_adapter_observable=isinstance(state.predictor, P2PFormerPredictor))
                 if isinstance(state.predictor, P2PFormerPredictor):
                     kwargs['audit'] = trace
@@ -303,7 +309,15 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
         except OSError:
             LOGGER.warning("Could not initialize batch diagnostic recording session=%s", m.session_id)
             audit = BatchDiagnostics(None, m.session_id, settings.batch_diagnostics_bytes)
-        audit("batch_manifest", manifest=payload, diagnostics_version=2)
+        audit("batch_manifest", manifest=payload, diagnostics_version=3,
+              original_upload_sha256=hashlib.sha256(data).hexdigest(),
+              fusion_build=FUSION_BUILD, fusion_policy=settings.batch_fusion_policy,
+              model_version=settings.model_version,
+              config_name=settings.config_path.name if settings.config_path else None,
+              checkpoint_name=settings.checkpoint_path.name if settings.checkpoint_path else None,
+              runtime_versions={"python": platform.python_version(), **{
+                  name: getattr(sys.modules.get(name), "__version__", None)
+                  for name in ("torch", "mmcv", "shapely")}})
         s = dict(m=m, fingerprint=fingerprint, original=pixels, images={}, hashes={}, results={}, failures={},
                  audit=audit, roi_calls=0, tiles={t.tile_id:t for t in m.tiles},
                  status='running', snapshot=None, finishing=False, stop=None,

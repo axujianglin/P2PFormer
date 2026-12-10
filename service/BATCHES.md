@@ -225,6 +225,29 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 `publication` 记录最终发布或回退。在 Linux 使用上面的 `rerun` 命令采集新批次，
 再对照原图检查接缝、来源退出情况和相邻建筑。
 
+## 导出单建筑自交证据
+
+使用对应批次的实际清单、审计、原图和可选的最终响应。原图默认整文件复制，使用
+`--crop-only` 时只保留裁区、阶段图及原图元数据。输入裁区重新解码，分类为
+`reconstructed`。审计版本 3 记录实际服务逆变换的点列和输入 BGR 像素哈希，
+可检查重建像素是否与服务输入一致。模型内部解码中间态和归一化张量仍未观测。
+
+```bash
+python -m tools.collect_self_intersection_evidence list \
+  --session-id "$SID" --audit "$AUDIT" --tile-id r00000_c00000
+
+python -m tools.collect_self_intersection_evidence \
+  --session-id "$SID" --source r00000_c00000/building_0038 --audit "$AUDIT" \
+  --original "$ORIGINAL" --manifest "$MANIFEST" --runtime-log service-runtime.log
+```
+
+列表查询也可使用原图 `--point X Y` 或 `--bbox X0 Y0 X1 Y1`。导出输出一个唯一的
+`diagnostics/self_intersection/<session_id>/case-*.zip` 路径。同目录里的解压文件含
+`report.txt` 和 `case_manifest.json`。ROI 预测仅标记为上下文候选，触发来源不证明建筑身份。
+运行日志只摘录已知格式的配置和批次终态字段。若历史审计已截断或缺少中间阶段，
+报告会列出缺口。需要更完整记录时启用批次审计、重启服务后从 SHORTER 提交新批次，
+再使用新的会话 ID 与实际提交清单导出。导出不会执行模型。
+
 ## 当前默认策略：overlap-roi-recovery-v1
 
 本节覆盖上文旧证据策略的默认行为。P2PFORMER_BATCH_FUSION_POLICY默认overlap。

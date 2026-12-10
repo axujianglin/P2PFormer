@@ -70,6 +70,8 @@ def restore_polygon_to_original(
             array[:, 0] = image_width - array[:, 0]
         if direction in {"vertical", "diagonal"}:
             array[:, 1] = image_height - array[:, 1]
+    if observe:
+        observe(after_inverse_flip=point_evidence(array)["points"])
 
     scale_factor = np.asarray(image_meta["scale_factor"], dtype=np.float64)
     if scale_factor.size == 1:
@@ -83,6 +85,8 @@ def restore_polygon_to_original(
 
     array[:, 0] /= width_scale
     array[:, 1] /= height_scale
+    if observe:
+        observe(after_inverse_resize=point_evidence(array)["points"])
 
     # Line points are sigmoid-bounded inside an RoI enlarged by
     # ``line_head.expand_scale`` (1.1 in the supplied configs). A detection
@@ -113,6 +117,8 @@ def restore_polygon_to_original(
     array[:, 0] = np.clip(array[:, 0], 0.0, float(original_width))
     array[:, 1] = np.clip(array[:, 1], 0.0, float(original_height))
     restored = array.tolist()
+    if observe:
+        observe(after_clipping=point_evidence(restored)["points"])
     if len(restored) > 1 and np.allclose(restored[0], restored[-1]):
         restored.pop()
     if len({(point[0], point[1]) for point in restored}) < 3:
@@ -262,6 +268,9 @@ class P2PFormerPredictor:
                           score=score if math.isfinite(score) else None,
                           model_size=list(map(int, image_meta["img_shape"][:2][::-1])),
                           input_size=[width, height], **metrics,
+                          roi_expand_scale=roi_expand_scale,
+                          **{name: list(map(int, image_meta[name])) for name in
+                             ("img_shape", "ori_shape", "pad_shape") if image_meta.get(name) is not None},
                           scale_factor=[float(v) if math.isfinite(v) else None
                                         for v in np.asarray(image_meta["scale_factor"]).reshape(-1)],
                           flip=bool(image_meta.get("flip", False)),
@@ -283,7 +292,7 @@ class P2PFormerPredictor:
                 bbox_xyxy=bbox[:4],
                 roi_expand_scale=roi_expand_scale,
                 reject=record if audit else None,
-                observe=metrics.update if audit else None,
+                observe=metrics.update if audit and getattr(audit, "capture_stages", True) else None,
             )
             if len(points) < 3:
                 invalid_polygon_count += 1
