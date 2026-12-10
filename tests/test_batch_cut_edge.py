@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from shapely.geometry import Polygon
 
-from service.fusion import reconcile, stable_id
+from service.fusion import reconcile_evidence as reconcile, stable_id
 
 
 @pytest.fixture

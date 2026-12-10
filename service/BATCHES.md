@@ -203,7 +203,7 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 `publication` 记录最终发布或回退。在 Linux 使用上面的 `rerun` 命令采集新批次，
 再对照原图检查接缝、来源退出情况和相邻建筑。
 
-## 当前默认策略：overlap-components-v1
+## 当前默认策略：overlap-roi-recovery-v1
 
 本节覆盖上文旧证据策略的默认行为。P2PFORMER_BATCH_FUSION_POLICY默认overlap。
 任何正面积交叠的有效原图多边形建立连通组；仅边线/点接触不归组。
@@ -211,12 +211,21 @@ P2PFORMER_MAX_UPLOAD_MB=100 python -m tools.replay_batch_diagnostics rerun /data
 组内有未被内部切片边界风险带标记的轮廓，按面积、score、score_cls、来源字典序选一条；
 即优先选择无截边候选，然后在这些候选中选择面积较大者，不再受旧匹配阈值限制。
 组内全部有截边则直接取多边形并集。成功时组内全部原始来源由一条最终结果替换。
-并集仍有内部截边、接触原影像外边界时仍输出一条，但标记pending_review。
+没有无截边代表且仍有内部截边时，孤立残片和并集都会尝试从上传原图裁区补推。
+裁区沿截断方向加倍扩展，根据残片尺寸最多尝试三种尺度，仍适用上述像素、次数和时间预算。
+补推使用批次阈值和相同的模型 Resize。对有轮廓的推理，JSONL 的
+`model_contour` 记录实际模型输入尺寸和缩放比例。仅有原图外边界截断时保持待复核。
+在原图像素坐标下，使用 1 像素测量带查找仍存在的直线截边，顶点保持原位。
+候选须覆盖每份残片至少 90%，在原内部截边的缺失侧有局部延续，且远离人工裁区边缘。
+发布前统一检查所有原结果和补推候选。只有覆盖其它待恢复组件至少 95%、
+且也消除了其截边时，才可随同替换。竞争或独立轮廓冲突保留原结果。
 无法用单外环表示的并集（例如有孔洞）仅输出一条待处理代表，并通过诊断和审计记录来源，
 不把它标记为成功并集；需要完整原始几何时开启批次审计。无效输入几何依旧记录拒绝原因。
-此模式不调用ROI重推；boundary_tolerance及smaller_coverage旧匹配阈值不参与分组。
+旧匹配阈值不参与正面积分组。`P2PFORMER_BATCH_BOUNDARY_TOLERANCE_PX` 同时用于补推跨边验证。
+诊断 `roi_attempts`、`roi_prediction` 和 `overlap_component` 可按来源追踪候选验证和最终替换。
+`detector_observation` 记录 NMS 后、请求阈值前的数量。零输出时无法区分 NMS 过滤与更早漏检。
 
-响应包含fusion_build="overlap-components-v1"、fusion_policy="overlap"，请在真实测试中核对。
+响应包含fusion_build="overlap-roi-recovery-v1"、fusion_policy="overlap"，请在真实测试中核对。
 旧证据引擎保留为显式选择：P2PFORMER_BATCH_FUSION_POLICY=evidence。
 历史证据策略测试显式使用evidence，新默认策略由tests/test_overlap_policy.py及批次HTTP测试覆盖。
 

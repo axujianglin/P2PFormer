@@ -56,7 +56,7 @@ def replay_group(session_id, image, tiles, members, neighbors, attempts):
                 ) if reason in a["rejected"]]
 
     output, diagnostics = reconcile(session_id, **image, tiles=tiles,
-                                    results=results, reinfer=infer)
+                                    results=results, reinfer=infer, policy="evidence")
     return ([p for p in output if set(p["original_polygon_ids"]).intersection(origins)],
             [d for d in diagnostics if set(d["sources"]).intersection(origins)])
 

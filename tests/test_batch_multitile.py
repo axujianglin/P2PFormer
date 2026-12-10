@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from service.fusion import reconcile, stable_id
+from service.fusion import reconcile_evidence as reconcile, stable_id
 
 
 @pytest.mark.parametrize("index, competing", [(0, False), (0, True), (1, False)])

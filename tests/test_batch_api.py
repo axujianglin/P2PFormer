@@ -1,5 +1,9 @@
 import time
+from dataclasses import replace
+from io import BytesIO
 from threading import Event
+import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 from test_service_api import settings, MockPredictor, image_bytes
 from service.app import create_app
@@ -58,28 +62,39 @@ def test_batch_final_replaces_low_iou_fragment(settings):
         assert wait_result(c, 's') == result
     polygon, = result['polygons']
     assert result['status'] == 'succeeded' and result['collection_mode'] == 'replace_auto'
-    assert result['fusion_build'] == 'overlap-components-v1'
+    assert result['fusion_build'] == 'overlap-roi-recovery-v1'
     assert result['fusion_paths']['complete_fragment']['published'] == 1
     assert polygon['points'] == [[8, 4], [24, 4], [24, 16], [8, 16]]
     assert polygon['original_polygon_ids'] == ['full/building_0001', 'part/building_0001']
     assert result['diagnostics'][0]['replaced_sources'] == ['part/building_0001']
 
 
-def test_batch_evidence_stays_out_of_http_and_records_roi_limit(settings, tmp_path):
-    from dataclasses import replace
+@pytest.mark.parametrize('pixel_limit,reason', [(1, 'roi_pixel_limit'), (12000, 'roi_call_limit')])
+def test_batch_evidence_stays_out_of_http_and_records_roi_limit(settings, tmp_path, pixel_limit, reason):
     from service.predictor import PredictedPolygon
 
-    settings = replace(settings, batch_diagnostics_dir=tmp_path, batch_roi_max_pixels=1)
-    predictor = MockPredictor([PredictedPolygon([[5, 2], [16, 2], [16, 16], [5, 16]], .9, .9)])
-    tiles = [dict(tile_id='a', x=0, y=0, width=16, height=20)]
+    settings = replace(settings, batch_fusion_policy='overlap', batch_diagnostics_dir=tmp_path,
+                       batch_roi_max_pixels=pixel_limit, batch_roi_max_calls=1)
+
+    class Predictor:
+        def infer(self, pixels, threshold):
+            if pixels.shape[:2] == (100, 80):
+                return [PredictedPolygon([[50, 20], [80, 20], [80, 50], [50, 50]], .9, .9)]
+            return []
+
+    predictor = Predictor()
+    manifest = dict(session_id='s', width=120, height=100, tile_count=1,
+                    tiles=[dict(tile_id='a', x=0, y=0, width=80, height=100)])
     with TestClient(create_app(settings, predictor)) as c:
-        assert create(c, tiles=tiles).is_success
+        assert c.post('/v1/auto/batches', headers={'X-API-Key': 'test-secret'},
+                      data={'manifest': json.dumps(manifest)},
+                      files={'original': ('original.png', image_bytes('PNG', (120, 100)))}).is_success
         response = c.put('/v1/auto/batches/s/tiles/a', headers={'X-API-Key': 'test-secret'},
-                         files={'image': ('a.png', image_bytes('PNG', (16, 20)))})
+                         files={'image': ('a.png', image_bytes('PNG', (80, 100)))})
         assert response.is_success
         result = wait_result(c, 's')
     assert result["pending_review_count"] == 1
-    assert result["diagnostics"][0]["attempts"][0]["reason"] == "roi_pixel_limit"
+    assert result["diagnostics"][0]["attempts"][-1]["reason"] == reason
     evidence, = tmp_path.glob("s-*.jsonl")
     events = [json.loads(line) for line in evidence.read_text().splitlines()]
     assert any(e["event"] == "input_polygon" and e["tile_id"] == "a" for e in events)
@@ -160,24 +175,36 @@ def test_batch_roi_replaces_fragment_in_final_response(settings):
 
         def infer(self, pixels, threshold):
             self.calls += 1
-            if self.calls == 1:
+            if pixels.shape[:2] == (100, 80):
                 points = [[50,20],[80,20],[80,50],[50,50]]
+            elif pixels.shape[:2] == (100, 90):
+                return []
             else:
-                # First ROI is (34,4,96,66); recovered roof is (45,20)-(90,50).
-                assert pixels.shape[:2] == (62,62)
+                # First ROI is (34,4,112,66); recovered roof is (45,20)-(90,50).
+                assert pixels.shape[:2] == (62,78)
+                assert pixels[16, 41].tolist() == [3, 7, 19]  # Original RGB pixel (75, 20), decoded BGR.
                 points = [[11,16],[56,16],[56,46],[11,46]]
             return [PredictedPolygon(points=points,score=.9,score_cls=.9)]
 
     predictor=Predictor()
-    with TestClient(create_app(settings,predictor)) as c:
-        manifest=dict(session_id='roi',width=120,height=100,tile_count=1,
-                      tiles=[dict(tile_id='a',x=0,y=0,width=80,height=100)])
+    original = Image.new('RGB', (120, 100))
+    original.putpixel((75, 20), (19, 7, 3))
+    def encode(image):
+        encoded = BytesIO()
+        image.save(encoded, format='PNG')
+        return encoded.getvalue()
+    with TestClient(create_app(replace(settings, batch_fusion_policy='overlap'), predictor)) as c:
+        manifest=dict(session_id='roi',width=120,height=100,tile_count=2,
+                      tiles=[dict(tile_id='a',x=0,y=0,width=80,height=100),
+                             dict(tile_id='b',x=30,y=0,width=90,height=100)])
         r=c.post('/v1/auto/batches',headers={'X-API-Key':'test-secret'},
                  data={'manifest':json.dumps(manifest)},
-                 files={'original':('original.png',image_bytes('PNG',(120,100)))})
+                 files={'original':('original.png',encode(original))})
         assert r.status_code==200
-        c.put('/v1/auto/batches/roi/tiles/a',headers={'X-API-Key':'test-secret'},
-              files={'image':('a.png',image_bytes('PNG',(80,100)))})
+        assert c.put('/v1/auto/batches/roi/tiles/a',headers={'X-API-Key':'test-secret'},
+                     files={'image':('a.png',encode(original.crop((0, 0, 80, 100))))}).is_success
+        assert c.put('/v1/auto/batches/roi/tiles/b',headers={'X-API-Key':'test-secret'},
+                     files={'image':('b.png',encode(original.crop((30, 0, 120, 100))))}).is_success
         result=wait_result(c,'roi')
         assert result['status']=='succeeded'
         assert result['collection_mode']=='replace_auto' and result['fusion_version']=='2'
@@ -186,10 +213,11 @@ def test_batch_roi_replaces_fragment_in_final_response(settings):
         assert p['fusion_method']=='original_roi_reinference'
         assert p['points']==[[45,20],[90,20],[90,50],[45,50]]
         assert p['original_polygon_ids']==['a/building_0001']
-        assert predictor.calls==2
+        assert predictor.calls==3
 
 
-def test_cancel_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings):
+@pytest.mark.parametrize('stop', ['cancelled', 'timed_out'])
+def test_interruption_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings, stop):
     from service.predictor import PredictedPolygon
 
     started, release = Event(), Event()
@@ -204,21 +232,23 @@ def test_cancel_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings):
 
     auth = {'X-API-Key': 'test-secret'}
     base = '/v1/auto/batches'
-    app = create_app(settings, Predictor())
+    app = create_app(replace(settings, batch_fusion_policy='overlap'), Predictor())
     with TestClient(app) as c:
         try:
             manifest = dict(session_id='cancel-roi', width=120, height=100, tile_count=1,
+                            timeout_seconds=1 if stop == 'timed_out' else 5,
                             tiles=[dict(tile_id='a', x=0, y=0, width=80, height=100)])
             assert c.post(base, headers=auth, data={'manifest': json.dumps(manifest)},
                           files={'original': ('original.png', image_bytes('PNG', (120, 100)))}).is_success
             assert c.put(base + '/cancel-roi/tiles/a', headers=auth,
                          files={'image': ('a.png', image_bytes('PNG', (80, 100)))}).is_success
             assert started.wait(2)
-            assert c.post(base + '/cancel-roi/cancel', headers=auth).is_success
+            if stop == 'cancelled':
+                assert c.post(base + '/cancel-roi/cancel', headers=auth).is_success
             result = wait_result(c, 'cancel-roi')
-            assert result['status'] == 'cancelled'
+            assert result['status'] == stop
             assert result['pending_review_count'] == 1
-            assert result['diagnostics'][0]['attempts'][0]['reason'] == 'cancelled'
+            assert result['diagnostics'][0]['attempts'][0]['reason'] == stop
             assert app.state.runtime.current_jobs == 1
         finally:
             release.set()
@@ -226,7 +256,6 @@ def test_cancel_during_roi_freezes_pending_result_and_keeps_gpu_gate(settings):
 
 
 def test_overlap_policy_is_used_by_batch_http(settings):
-    from dataclasses import replace
     from service.predictor import PredictedPolygon
     settings = replace(settings, batch_fusion_policy='overlap')
     predictions=[PredictedPolygon([[4,4],[24,4],[24,16],[4,16]],.8,.8),

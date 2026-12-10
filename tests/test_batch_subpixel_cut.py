@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from shapely.geometry import LineString, Polygon
 
-from service.fusion import _cut_trace, reconcile
+from service.fusion import _cut_trace, reconcile_evidence as reconcile
 
 
 @pytest.mark.parametrize("points", [

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from shapely.geometry import Polygon
 
-from service.fusion import _has_outer_cut, reconcile
+from service.fusion import _has_outer_cut, reconcile_evidence as reconcile
 
 
 @pytest.fixture

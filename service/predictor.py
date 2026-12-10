@@ -166,6 +166,11 @@ class P2PFormerPredictor:
         finally:
             del self.model.convert_contour2mask
 
+        if audit:
+            audit("detector_observation", stage="post_nms_before_request_threshold",
+                  count=len(captured["contours"][0]) if "contours" in captured else 0,
+                  score_threshold=score_threshold, pre_nms_observable=False,
+                  zero_output_interpretation="cannot_distinguish_nms_or_earlier_miss")
         if "contours" not in captured:
             # The model bypasses polygon construction when no boxes exist.
             LOGGER.info(
@@ -197,6 +202,7 @@ class P2PFormerPredictor:
                           reason=reason, coordinate_space="model_resized_image_pixel",
                           points=[[float(v) if math.isfinite(v) else None for v in point]
                                   for point in polygon.reshape(-1, 2)],
+                          bbox_xyxy=[float(v) if math.isfinite(v) else None for v in bbox[:4]],
                           score=score if math.isfinite(score) else None,
                           model_size=list(map(int, image_meta["img_shape"][:2][::-1])),
                           input_size=[width, height],

@@ -2,7 +2,7 @@ import pytest
 from shapely.geometry import Polygon, box
 from types import SimpleNamespace
 
-from service.fusion import reconcile, stable_id
+from service.fusion import reconcile_evidence as reconcile, stable_id
 from test_batch_fusion import rect, tile
 
 

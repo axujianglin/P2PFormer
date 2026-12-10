@@ -137,6 +137,9 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
                 return await wait_prediction(s, job, 60), None
             except TimeoutError:
                 return [], interrupted(s) or 'roi_timeout'
+            except Exception:
+                LOGGER.exception("Batch ROI inference failed for session %r at %r", m.session_id, roi)
+                raise
 
         def reinfer(roi, sources=None):
             predictions, reason = asyncio.run_coroutine_threadsafe(crop(roi, sources), loop).result()
@@ -161,7 +164,7 @@ def install_batches(app, state, settings, authorize, decode, build, Error):
             'partial_failed' if s['failures'] or any(
                 d['reason'] not in {'cut_edge_quality_selection', 'polygon_union',
                                     'complete_fragment_selection', 'duplicate_selection', 'direct_selection_rejected',
-                                    'polygon_union_rejected'} for d in diagnostics
+                                    'polygon_union_rejected', 'original_roi_reinference'} for d in diagnostics
             ) or any(p['review_status'] == 'pending_review' for p in polygons) else 'succeeded')
         s['snapshot'] = dict(**view(s), coordinate_space='original_image_pixel',
                              polygons=polygons, diagnostics=diagnostics,

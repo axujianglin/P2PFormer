@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 from itertools import combinations
+from shapely.affinity import translate
 from shapely.geometry import LineString, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import linemerge, unary_union
@@ -10,7 +11,7 @@ from shapely.validation import explain_validity
 
 from .config import DEFAULT_BATCH_SMALLER_COVERAGE
 
-FUSION_BUILD = "overlap-components-v1"
+FUSION_BUILD = "overlap-roi-recovery-v1"
 
 def stable_id(session, sources):
     return 'building_' + hashlib.sha256(json.dumps([session, sorted(sources)], separators=(',', ':')).encode()).hexdigest()[:24]
@@ -182,11 +183,11 @@ def _has_outer_cut(geometry, width, height):
                    (1, height, [(0, height), (width, height)])))
 
 
-def _internal_cuts(record, tile, width, height):
+def _internal_cuts(record, tile, width, height, tolerance=.5):
     cuts = {}
     for name, internal, endpoints, axis, coordinate, direction in _tile_edges(tile, width, height):
         if internal:
-            trace = _cut_trace(record['g'], axis, coordinate, LineString(endpoints))
+            trace = _cut_trace(record['g'], axis, coordinate, LineString(endpoints), tolerance)
             if trace is not None:
                 cuts[name] = trace, axis, coordinate, direction
     return cuts
@@ -880,6 +881,115 @@ def reconcile_evidence(session, width, height, tiles, results, reinfer, audit=No
     return sorted(output, key=lambda p: p['id']), diagnostics
 
 
+def _recovery_crops(geometry, cuts, width, height):
+    """Use asymmetric context across the evidenced internal tile cuts."""
+    bounds = geometry.bounds
+    span = max(bounds[2]-bounds[0], bounds[3]-bounds[1])
+    previous = None
+    for scale in (.5, 1., 2.):
+        pad = max(16, math.ceil(span*scale))
+        margins = [pad] * 4
+        for _, axis, _, direction in cuts:
+            margins[axis + (2 if direction > 0 else 0)] = 2*pad
+        roi = (max(0, math.floor(bounds[0])-margins[0]),
+               max(0, math.floor(bounds[1])-margins[1]),
+               min(width, math.ceil(bounds[2])+margins[2]),
+               min(height, math.ceil(bounds[3])+margins[3]))
+        if roi != previous:
+            yield roi
+        previous = roi
+
+
+def _continues_cuts(geometry, cuts, tolerance):
+    for trace, axis, _, direction in cuts:
+        # The previous cut must be inside the recovered roof, not merely
+        # coincident with its boundary. Require local support on the missing side.
+        support = trace.intersection(geometry).difference(geometry.boundary.buffer(.5)).length
+        offset = direction * max(2., tolerance)
+        beyond = translate(trace, xoff=offset if axis == 0 else 0,
+                           yoff=offset if axis == 1 else 0)
+        continuation = beyond.intersection(geometry).length
+        # Endpoint correspondence can differ by half a pixel on each side.
+        if (support < max(.5 * trace.length, .85 * trace.length - 1)
+                or continuation < .75 * trace.length):
+            return False
+    return True
+
+
+_OVERLAP_CUT_BAND_PX = 1.
+
+
+def _remaining_overlap_cuts(group, tiles, width, height, geometry):
+    # A resize/inverse-resize can put a straight cut just inside the edge.
+    # Measure within one original-image pixel without changing any vertices.
+    boundary_band = geometry.boundary.buffer(_OVERLAP_CUT_BAND_PX)
+    for record in group:
+        tile = tiles[record['tile_ids'][0]]
+        for trace, axis, coordinate, direction in _internal_cuts(
+                record, tile, width, height, _OVERLAP_CUT_BAND_PX).values():
+            remaining = trace.intersection(boundary_band)
+            sections = getattr(remaining, 'geoms', [remaining])
+            for section in sections:
+                if section.geom_type == 'LineString' and section.length >= 2:
+                    yield section, axis, coordinate, direction
+
+
+def _recover_overlap(item, width, height, reinfer, audit, tolerance):
+    attempts = []
+    sources, cuts = item['sources'], item['cuts']
+    for roi in _recovery_crops(item['selected']['g'], cuts, width, height):
+        attempt = dict(roi=list(roi), round=len(attempts)+1,
+                       crop_size=[roi[2]-roi[0], roi[3]-roi[1]], candidates=[])
+        attempts.append(attempt)
+        try:
+            predictions = list(reinfer(roi, sources) if audit else reinfer(roi))
+        except ReinferenceUnavailable as exc:
+            attempt['reason'] = str(exc)
+            break
+        except Exception:
+            attempt['reason'] = 'reinference_exception'
+            continue
+        viable = []
+        for p in predictions:
+            points = [[x+roi[0], y+roi[1]] for x, y in p.points]
+            _, geometry, repair = _validated_geometry(points)
+            reason = None
+            coverage = []
+            if not geometry.is_valid or geometry.area <= 0:
+                reason = 'invalid_geometry'
+            elif not box(0, 0, width, height).covers(geometry) or not box(*roi).covers(geometry):
+                reason = 'outside_roi_or_image'
+            else:
+                coverage = [geometry.intersection(r['g']).area/r['g'].area for r in item['group']]
+                x0, y0, x1, y1 = geometry.bounds
+                if min(coverage) < .9:
+                    reason = 'insufficient_fragment_coverage'
+                elif not _continues_cuts(geometry, cuts, tolerance):
+                    reason = 'no_internal_cut_continuation'
+                elif ((roi[0] > 0 and x0 <= roi[0]+2) or (roi[1] > 0 and y0 <= roi[1]+2)
+                      or (roi[2] < width and x1 >= roi[2]-2) or (roi[3] < height and y1 >= roi[3]-2)):
+                    reason = 'roi_boundary_truncation'
+                elif _has_outer_cut(geometry, width, height):
+                    reason = 'original_image_boundary'
+            metrics = dict(polygon_id=getattr(p, 'id', None), reason=reason,
+                           fragment_coverage=coverage, score=p.score, score_cls=p.score_cls)
+            attempt['candidates'].append(metrics)
+            if audit:
+                audit('roi_prediction', sources=sources, roi=list(roi), points=points,
+                      coordinate_space='original_image_pixel', normalization=repair, **metrics)
+            if reason is None:
+                viable.append(dict(g=geometry, points=_canonical_ring(geometry),
+                                   score=p.score, score_cls=p.score_cls))
+        if len(viable) == 1:
+            attempt['reason'] = 'validated_geometry'
+            return viable[0], attempts
+        if len(viable) > 1:
+            attempt['reason'] = 'multiple_valid_candidates'
+            break
+        attempt['reason'] = 'validation_rejected' if predictions else 'zero_predictions'
+    return None, attempts
+
+
 def reconcile(session, width, height, tiles, results, reinfer, audit=None,
               boundary_tolerance=3., path_stats=None, smaller_coverage=DEFAULT_BATCH_SMALLER_COVERAGE,
               policy='overlap'):
@@ -890,7 +1000,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
         raise ValueError('Unknown batch fusion policy')
     records, diagnostics = _records(width, height, tiles, results, audit)
     unseen = set(range(len(records)))
-    output = []
+    components = []
     while unseen:
         component = {min(unseen)}
         unseen -= component
@@ -911,6 +1021,7 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
         confirmed = True
         method = 'duplicate_selection' if complete else 'polygon_union'
         reason = None
+        cuts = []
         if not complete:
             geometry = unary_union([r['g'] for r in group])
             if geometry.geom_type != 'Polygon' or not geometry.is_valid or geometry.interiors:
@@ -921,22 +1032,89 @@ def reconcile(session, width, height, tiles, results, reinfer, audit=None,
                 selected = dict(selected, g=geometry, points=_canonical_ring(geometry))
                 # A union can still be a fragment: do not label unresolved
                 # source cut edges as a recovered complete building.
-                if any(trace.intersection(geometry.boundary.buffer(.5)).length >= 2
-                       for r in group for trace, _, _, _ in
-                       _internal_cuts(r, tiles[r['tile_ids'][0]], width, height).values()):
+                cuts = list(_remaining_overlap_cuts(group, tiles, width, height, geometry))
+                if cuts:
                     confirmed = False
                     reason = 'union_retains_internal_cut'
         if _has_outer_cut(selected['g'], width, height):
             confirmed = False
             reason = reason or 'original_image_boundary'
+        components.append(dict(group=group, sources=sources, tids=tids, selected=selected,
+                               complete=complete, method=method, confirmed=confirmed,
+                               reason=reason, cuts=cuts))
+
+    # Compute all proposals against the same frozen components. Do not let
+    # an earlier proposal consume a later component before checking conflicts.
+    proposals = {}
+    for i, item in enumerate(components):
+        if item['cuts']:
+            recovered, attempts = _recover_overlap(item, width, height, reinfer, audit,
+                                                   boundary_tolerance)
+            item['attempts'] = attempts
+            if recovered:
+                proposals[i] = recovered
+            else:
+                item['reason'] = attempts[-1]['reason']
+
+    claims = {}
+    conflicts = {i: set() for i in proposals}
+    for i, recovered in proposals.items():
+        claims[i] = set()
+        roof = recovered['g']
+        for j, other in enumerate(components):
+            if i == j:
+                continue
+            overlaps = [roof.intersection(r['g']).area/r['g'].area for r in other['group']]
+            if not any(v > 0 for v in overlaps):
+                continue
+            if (not other['complete'] and other['cuts'] and min(overlaps) >= .95
+                    and _continues_cuts(roof, other['cuts'], boundary_tolerance)):
+                claims[i].add(j)
+            else:
+                conflicts[i].add(j)
+    for i, j in combinations(proposals, 2):
+        if (claims[i] & claims[j] or i in claims[j] or j in claims[i]
+                or proposals[i]['g'].intersection(proposals[j]['g']).area > 0):
+            conflicts[i].add(j)
+            conflicts[j].add(i)
+    blocked = {i for i, others in conflicts.items() if others}
+    absorbed = set().union(*(claims[i] for i in proposals.keys()-blocked))
+    output = []
+    for i, item in enumerate(components):
+        if audit and 'attempts' in item:
+            audit('roi_attempts', sources=item['sources'], attempts=item['attempts'])
+        if i in absorbed:
+            continue
+        selected, sources, tids = item['selected'], item['sources'], item['tids']
+        method, confirmed, reason = item['method'], item['confirmed'], item['reason']
+        if i in blocked:
+            reason = 'roi_overlaps_competing_component'
+        elif i in proposals:
+            selected = proposals[i]
+            sources = sorted(sources + [s for j in claims[i] for s in components[j]['sources']])
+            tids = sorted(set(tids).union(*(components[j]['tids'] for j in claims[i])))
+            method, confirmed, reason = 'original_roi_reinference', True, None
         polygon = _polygon(session, selected, sources, tids, method, confirmed)
         output.append(polygon)
         evidence = dict(reason=reason or method, policy='overlap', sources=sources,
-                        retained_source=selected['sources'][0] if complete else None,
-                        replaced_sources=sorted(set(sources)-set(selected['sources'])) if complete else sources,
-                        candidate_count=len(group), unclipped_count=len(complete),
+                        retained_source=item['selected']['sources'][0] if item['complete'] else None,
+                        replaced_sources=(sorted(set(sources)-set(selected['sources'])) if item['complete']
+                                          else sources if confirmed else []),
+                        candidate_count=len(sources), unclipped_count=len(item['complete']),
                         selection_order='unclipped_then_area_then_confidence_then_source')
-        if len(group)>1 or not confirmed:
+        if 'attempts' in item:
+            evidence.update(attempts=item['attempts'], cut_sources=item['sources'],
+                            cuts=[dict(points=list(trace.coords), axis=axis, coordinate=coord,
+                                       direction=direction) for trace, axis, coord, direction in item['cuts']])
+            if i in blocked:
+                evidence['competing_sources'] = sorted(
+                    s for j in conflicts[i] for s in components[j]['sources'])
+            if confirmed:
+                evidence.update(roi=item['attempts'][-1]['roi'],
+                                roi_round=item['attempts'][-1]['round'],
+                                score=selected['score'], score_cls=selected['score_cls'],
+                                absorbed_sources=sorted(s for j in claims[i] for s in components[j]['sources']))
+        if len(sources)>1 or not confirmed or 'attempts' in item:
             diagnostics.append(evidence)
         if audit:
             audit('overlap_component', **evidence, output_id=polygon['id'],
